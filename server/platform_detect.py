@@ -1,0 +1,177 @@
+"""Detect session type, desktop environment, and available helper tools."""
+
+from __future__ import annotations
+
+import functools
+import os
+import shutil
+import subprocess
+
+X11 = "x11"
+WAYLAND = "wayland"
+
+GNOME = "gnome"
+KDE = "kde"
+WLROOTS = "wlroots"  # sway, Hyprland, river, Wayfire
+OTHER = "other"
+
+#: Where scripts/setup.sh puts any helper it provisions itself. Outside the
+#: bundle, so reinstalling the extension does not discard it. Nothing needs to
+#: live here for a default install; it exists for optional extras.
+PRIVATE_BIN = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "linux-computer-use", "bin",
+)
+
+
+def _extend_path() -> None:
+    """Put user-level bin directories on PATH before anything probes for tools.
+
+    Claude Desktop starts the server with a minimal PATH that omits
+    ~/.local/bin, so a helper the user installed without root would otherwise
+    be invisible to both shutil.which and subprocess.
+    """
+    current = os.environ.get("PATH", "")
+    entries = current.split(os.pathsep) if current else []
+    for candidate in (PRIVATE_BIN, os.path.expanduser("~/.local/bin"),
+                      "/usr/local/bin"):
+        if candidate not in entries and os.path.isdir(candidate):
+            entries.insert(0, candidate)
+    os.environ["PATH"] = os.pathsep.join(entries)
+
+
+_extend_path()
+
+#: Helper binaries the backends probe for.
+KNOWN_TOOLS = (
+    "grim", "slurp", "gnome-screenshot", "spectacle", "scrot", "maim",
+    "import", "magick", "convert", "ffmpeg", "xwd",
+    "ydotool", "wtype", "dotool", "xdotool", "kdotool", "wmctrl", "xprop",
+    "xrandr", "wl-copy", "wl-paste", "xclip", "xsel", "notify-send",
+    "gdbus", "qdbus", "qdbus6", "busctl", "gio", "gtk-launch", "xdg-open",
+    "gsettings", "gnome-extensions",
+)
+
+
+def run(cmd: list[str], timeout: float = 10.0, check: bool = False,
+        input_data: bytes | None = None) -> subprocess.CompletedProcess:
+    """Run a command, never raising on non-zero unless asked."""
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        timeout=timeout,
+        check=check,
+        input=input_data,
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def session_type() -> str:
+    st = (os.environ.get("XDG_SESSION_TYPE") or "").lower()
+    if st in (X11, WAYLAND):
+        return st
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return WAYLAND
+    if os.environ.get("DISPLAY"):
+        return X11
+    return OTHER
+
+
+@functools.lru_cache(maxsize=1)
+def desktop() -> str:
+    raw = " ".join(
+        os.environ.get(k, "")
+        for k in ("XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION")
+    ).lower()
+    if "gnome" in raw or "unity" in raw or "cinnamon" in raw:
+        return GNOME
+    if "kde" in raw or "plasma" in raw:
+        return KDE
+    if any(k in raw for k in ("sway", "hyprland", "river", "wayfire", "wlroots", "niri")):
+        return WLROOTS
+    # Fall back to sniffing what is actually on the bus / in the process list.
+    if os.environ.get("SWAYSOCK") or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return WLROOTS
+    return OTHER
+
+
+@functools.lru_cache(maxsize=1)
+def available_tools() -> dict[str, str]:
+    return {t: p for t in KNOWN_TOOLS if (p := shutil.which(t))}
+
+
+def has(tool: str) -> bool:
+    return tool in available_tools()
+
+
+@functools.lru_cache(maxsize=1)
+def uinput_writable() -> bool:
+    try:
+        fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+@functools.lru_cache(maxsize=1)
+def ydotool_socket() -> str | None:
+    """Locate a running ydotoold socket, if any."""
+    candidates = [
+        os.environ.get("YDOTOOL_SOCKET"),
+        f"/run/user/{os.getuid()}/.ydotool_socket",
+        "/tmp/.ydotool_socket",
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def gnome_shell_version() -> str | None:
+    if desktop() != GNOME or not has("gdbus"):
+        return None
+    proc = run([
+        "gdbus", "call", "--session", "--dest", "org.gnome.Shell",
+        "--object-path", "/org/gnome/Shell",
+        "--method", "org.freedesktop.DBus.Properties.Get",
+        "org.gnome.Shell", "ShellVersion",
+    ])
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.decode("utf-8", "replace")
+    # Format: (<'50.1'>,)
+    start, end = out.find("'"), out.rfind("'")
+    return out[start + 1:end] if 0 <= start < end else None
+
+
+@functools.lru_cache(maxsize=1)
+def gnome_helper_available() -> bool:
+    """True if the bundled GNOME Shell extension is installed and responding."""
+    if not has("gdbus"):
+        return False
+    proc = run([
+        "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
+        "--object-path", "/com/anthropic/ClaudeComputerUse",
+    ], timeout=6)
+    return proc.returncode == 0 and b"ListWindows" in proc.stdout
+
+
+def invalidate() -> None:
+    """Drop cached detection, e.g. after the session environment is refreshed."""
+    for fn in (session_type, desktop, available_tools, uinput_writable,
+               ydotool_socket, gnome_shell_version, gnome_helper_available):
+        fn.cache_clear()
+
+
+def summary() -> dict:
+    return {
+        "session_type": session_type(),
+        "desktop": desktop(),
+        "gnome_shell_version": gnome_shell_version(),
+        "gnome_helper_extension": gnome_helper_available(),
+        "uinput_writable": uinput_writable(),
+        "ydotool_socket": ydotool_socket(),
+        "tools": sorted(available_tools()),
+    }

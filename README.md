@@ -1,0 +1,349 @@
+# Linux Computer Use
+
+An MCP extension that lets Claude see and control a Linux desktop — screenshots,
+mouse, keyboard, windows, clipboard, and applications. It closes the gap left by
+the existing Windows, macOS, and Android computer-use integrations.
+
+Packaged as a `.mcpb` bundle, and equally usable as a plain stdio MCP server.
+
+## What works where
+
+| Capability | GNOME Wayland | KDE Wayland | wlroots (sway/Hyprland) | X11 |
+|---|---|---|---|---|
+| Screenshots | XDG portal | XDG portal / Spectacle | grim | maim / scrot / import / ffmpeg |
+| Mouse & keyboard | uinput | uinput | uinput | uinput / xdotool |
+| Window management | helper extension | KWin scripting (built in) | swaymsg / hyprctl, else foreign-toplevel (built in) | wmctrl + xdotool |
+| Clipboard | wl-clipboard | wl-clipboard | wl-clipboard | xclip / xsel |
+| Apps, notifications | XDG desktop entries, libnotify | same | same | same |
+
+### Why uinput
+
+Input is injected through a virtual **absolute-positioning** device created
+directly on `/dev/uinput`. This matters more than it sounds:
+
+- It is compositor-independent — the kernel presents a real input device, so
+  Wayland compositors accept it where they reject `xdotool` entirely.
+- Absolute axes are immune to pointer acceleration. Tools that emulate absolute
+  movement with relative deltas (including `ydotool`'s `--absolute` mode, whose
+  own help text warns you to disable acceleration) drift; this does not.
+
+On a 4480×1440 dual-monitor setup the bundled self-test measures a **1px**
+positioning spread across the full desktop.
+
+`ydotool` and `xdotool` remain available as fallbacks.
+
+## Requirements
+
+- Python 3.9+ (no third-party packages required)
+- Write access to `/dev/uinput` for input control
+- A handful of small helper tools, most of which are already installed on a
+  typical desktop. `scripts/setup.sh` installs whatever is missing, for Debian,
+  Fedora, Arch, openSUSE, and Alpine families. By hand:
+
+```bash
+# Ubuntu / Debian
+sudo apt install wl-clipboard libnotify-bin
+
+# X11 sessions additionally want:
+sudo apt install wmctrl xdotool maim
+```
+
+Pillow and ImageMagick are both optional; either one enables cropping and
+higher-quality downscaling, and the extension degrades gracefully without them.
+
+## Install
+
+```bash
+scripts/setup.sh
+```
+
+That is the whole thing. It detects your distro, architecture, session, and
+which desktops are installed, then provisions everything for **all** of them —
+a machine with both GNOME and KDE gets both, so window management works
+whichever one you log into.
+
+Specifically it: installs missing helper packages through your package manager,
+configures `/dev/uinput` access, and installs the GNOME Shell helper extension.
+KDE needs nothing installed. It is idempotent, so re-running it is the fastest
+way to check your setup.
+
+Anything it cannot do for you — typing a sudo password, logging out and back in —
+is collected into a numbered list at the end rather than aborting the run:
+
+```
+Setup finished, with 2 steps left for you:
+
+  1. sudo /path/to/scripts/install-uinput-rule.sh
+  2. log out and back in - the GNOME helper then activates by itself
+```
+
+Useful flags: `--dry-run` to see the plan, `-y` for unattended, `--no-sudo` to
+never escalate, `--offline`, and `--force`. `--help` lists them all.
+
+### Other Wayland compositors need nothing either
+
+river, Wayfire, labwc, niri and COSMIC — and sway or Hyprland without their CLI
+installed — are driven through `zwlr_foreign_toplevel_management_v1`, spoken
+directly on the compositor socket in pure Python
+(`server/backends/wayland_toplevel.py`). Listing, focus, close, minimise,
+maximise and fullscreen all work. That protocol has no move or resize request,
+so `move_resize` reports plainly that it is unavailable rather than failing
+silently; where `swaymsg` or `hyprctl` is present those are preferred, since
+they can move windows.
+
+Compositors offering only the newer `ext_foreign_toplevel_list_v1` (which is
+list-only by design) get window listing, and control reports why it cannot work.
+
+### KDE needs nothing installed
+
+Window management on KDE runs through KWin's own scripting engine, driven over
+D-Bus from pure Python (`server/backends/kwin.py` and `dbus_lite.py`). There is
+no binary to install, so x86_64 and aarch64 behave identically.
+
+This replaces `kdotool`, which does the same thing in Rust. Upstream publishes
+an x86_64 build only, so every other architecture had to compile it — pulling in
+a Rust toolchain, `libdbus-1` headers, and a `rustup` fallback for distros whose
+Rust predates edition 2024. None of that is needed any more, and `setup.sh` no
+longer carries it. If a `kdotool` binary happens to be on `PATH`, the server
+still falls back to it should KWin's scripting engine ever be unavailable.
+
+Why scripting rather than a Wayland protocol: KWin advertises neither
+`zwlr_foreign_toplevel_manager_v1` nor `ext_foreign_toplevel_list_v1` to
+unprivileged clients — on Plasma 6.6 not one of the 65 globals it exposes offers
+a window list. Its scripting engine is the only route an ordinary application
+has. A KWin script cannot return a value, so it calls D-Bus back into the
+server, which is why the server is a real D-Bus peer rather than a `gdbus`
+caller.
+
+Under fractional scaling KWin reports geometry in *logical* coordinates while
+every coordinate the model uses is a framebuffer pixel. The backend converts
+using one desktop-wide ratio, deliberately not each output's
+`devicePixelRatio` — a Wayland desktop capture is composited at a single uniform
+scale, so per-output conversion would place windows on the wrong monitor.
+
+Everything the script provisions lives in
+`~/.local/share/linux-computer-use/`, outside the bundle, so upgrading or
+reinstalling the `.mcpb` does not discard it. The server adds that directory to
+its own `PATH` at startup, because Claude Desktop launches the server with a
+minimal environment in which `~/.local/bin` is not searched.
+
+### Finishing setup from inside Claude
+
+The `.mcpb` format has no post-install hook, so an extension cannot provision
+itself at install time. The next best thing is built in: after installing the
+bundle, ask Claude to **"check your setup"**. The `setup` tool reports every
+component and, with `apply: true`, runs `scripts/setup.sh` for everything that
+does not need root — then hands back the exact commands you still have to run.
+
+Steps 1 and 2 below are what `setup.sh` automates; they are documented here for
+anyone who would rather do it by hand.
+
+### 1. Grant input access
+
+```bash
+sudo scripts/install-uinput-rule.sh
+```
+
+This loads the `uinput` module at boot, adds you to the `input` group, and
+installs a udev rule. **Log out and back in** afterwards if it added you to a
+new group.
+
+Verify:
+
+```bash
+python3 -c "import os; os.close(os.open('/dev/uinput', os.O_WRONLY)); print('ok')"
+```
+
+### 2. Enable window management (GNOME Wayland only)
+
+GNOME on Wayland exposes no window API to applications, and the Shell's `Eval`
+endpoint is disabled. The bundled helper extension provides a narrow D-Bus
+interface for exactly the operations this server needs:
+
+```bash
+scripts/install-gnome-extension.sh
+```
+
+GNOME Shell only scans for new extensions at login and cannot restart in place
+on Wayland, so **log out and back in**. Nothing needs to be run afterwards:
+`setup.sh` has already added the helper to `org.gnome.shell enabled-extensions`,
+so the Shell loads it by itself. To confirm:
+
+```bash
+gnome-extensions info claude-computer-use@anthropic.com   # should say State: ACTIVE
+```
+
+Everything except window management works without this step.
+
+`setup.sh` writes that GSettings key directly instead of running
+`gnome-extensions enable`, because that command behaves differently depending on
+whether the Shell is running. With no Shell it writes the same key (and validates
+nothing — it will happily enable a UUID that does not exist). Inside a live GNOME
+session it goes over D-Bus to a Shell that has not rescanned since the files were
+copied, and can fail there, leaving the extension installed but never enabled.
+Writing the key works identically in both cases, and appends to the list rather
+than replacing it, so your other extensions are untouched. An entry in
+`disabled-extensions` overrides `enabled-extensions`, so that is cleared too.
+
+Upgrading the helper needs the same log out and back in. GNOME Shell caches
+extension modules for the life of the session, `disable`/`enable` re-runs the
+old code, and the `ReloadExtension` D-Bus method was removed upstream, so
+replacing the files alone changes nothing until the next login.
+
+KDE needs no equivalent step: window management is built in. sway and Hyprland
+need nothing extra either.
+
+### 3. Build and install the extension
+
+```bash
+scripts/build.sh
+```
+
+This produces `dist/linux-computer-use-1.0.0.mcpb`. Install it by dragging the
+file onto Claude Desktop's **Settings → Extensions** pane.
+
+To use it with Claude Code instead:
+
+```bash
+claude mcp add linux-computer-use -- python3 /path/to/server/main.py
+```
+
+> **Note on Claude Desktop for Linux:** Anthropic ships Claude Desktop for macOS
+> and Windows. If you are running one of the community Linux builds, `.mcpb`
+> installation works the same way. The server is a standard stdio MCP server, so
+> it also runs under Claude Code or any other MCP client on Linux today.
+
+## Verify the install
+
+```bash
+python3 scripts/selftest.py
+```
+
+This opens a test window, drives the real input stack against it, and checks
+that clicks land on the right pixels and typed text arrives intact:
+
+```
+  PASS  input backend available - uinput
+  PASS  capture full desktop - 4480x1440 via portal in 0.52s
+  PASS  geometry matches capture - 4480x1440
+  PASS  clicks land on target - 4/5 landed in-window, implied origin (1920, -1), spread 1px
+  PASS  typed text arrives intact - 20 chars
+```
+
+Pass `--no-interactive` to skip the window and test only capture and detection.
+
+The foreign-toplevel backend cannot be exercised on GNOME or KDE, since neither
+offers the protocol. It has its own harness that stands up a socket speaking the
+real Wayland wire protocol and drives the backend through it, so it runs
+anywhere:
+
+```bash
+python3 scripts/test-wayland-toplevel.py
+```
+
+## Tools
+
+| Tool | Purpose |
+|---|---|
+| `screenshot` | Capture the desktop, one monitor, or a region |
+| `click` | Click at desktop coordinates, single/double/triple, any button |
+| `move_mouse` | Move the pointer without clicking |
+| `drag` | Press, drag, and release between two points |
+| `scroll` | Scroll in any direction, optionally over a target |
+| `type_text` | Type literal text |
+| `press_keys` | Key combinations like `ctrl+s`, `alt+Tab`, `ctrl+a Delete` |
+| `get_desktop_info` | Geometry, monitors, session type, active backends |
+| `setup` | Report install state and finish the parts that need no root |
+| `list_windows` | Open windows with titles, apps, positions |
+| `control_window` | Focus, close, move, resize, minimize, maximize, fullscreen |
+| `clipboard` | Read and write the system clipboard |
+| `list_applications` | Installed desktop applications |
+| `launch_application` | Start an app, or open a file or URL |
+| `notify` | Show a desktop notification |
+| `wait` | Pause while the desktop settles |
+
+### Coordinates
+
+All coordinates are **desktop pixels**, with `(0,0)` at the top-left of the full
+multi-monitor desktop. Screenshots are downscaled for transmission, but the
+coordinates you pass are always in full-resolution desktop space — the
+`screenshot` tool says so in its response, and `get_desktop_info` reports the
+authoritative dimensions.
+
+Desktop size is measured from an actual screenshot rather than a display API, so
+the pixel grid Claude reasons about is exactly the grid the pointer moves in,
+even under fractional scaling where logical and framebuffer geometry disagree.
+
+## Settings
+
+Configurable in Claude Desktop's extension settings, or by environment variable
+when running the server directly:
+
+| Setting | Variable | Default | Effect |
+|---|---|---|---|
+| Allow mouse and keyboard control | `LCU_ALLOW_INPUT` | `true` | Off gives a read-only, screenshot-only setup |
+| Allow window management | `LCU_ALLOW_WINDOW_CONTROL` | `true` | |
+| Allow launching applications | `LCU_ALLOW_APP_LAUNCH` | `true` | |
+| Maximum screenshot dimension | `LCU_MAX_IMAGE_DIM` | `1400` | Lower costs fewer tokens; higher keeps small text legible |
+| Input backend | `LCU_INPUT_BACKEND` | `auto` | `auto`, `uinput`, `ydotool`, or `xdotool` |
+
+## Troubleshooting
+
+Start with `get_desktop_info` — it reports the detected session, the chosen
+backends, and why anything unavailable is unavailable.
+
+**Everything but input fails, and `get_desktop_info` reports session `other` /
+desktop `other`** — the host started the server without the graphical session's
+environment. Claude Desktop passes only `HOME`, `USER`, `LOGNAME`, `SHELL` and
+`PATH`, so `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` are all absent. The symptoms are distinctive:
+`import: unable to open X server ''`, `ffmpeg ... Authorization required, but no
+authorization protocol specified`, and applications that "launch" successfully
+without ever appearing. Input keeps working throughout, because `/dev/uinput`
+goes through the kernel and needs no environment at all.
+
+`server/session_env.py` recovers those variables at startup from the user's
+systemd manager, from a process belonging to the graphical session, and from
+well-known socket paths, validating each one before use — including testing X
+cookies against the running server, since a previous login leaves behind
+plausible-looking cookies that the current server rejects. `get_desktop_info`
+reports what it recovered under `session_env`. Set `LCU_NO_ENV_BOOTSTRAP=1` to
+disable the recovery and supply the variables yourself.
+
+**"No usable input backend"** — `/dev/uinput` is not writable. Run
+`sudo scripts/install-uinput-rule.sh` and log out and back in. Note that
+`xdotool` cannot inject input into Wayland compositors at all.
+
+**Screenshots fail on GNOME Wayland** — modern GNOME refuses the private
+`org.gnome.Shell.Screenshot` interface to unprivileged callers, and
+`gnome-screenshot` fails with it. The portal path is used instead; if a
+permission dialog appears, approve it once.
+
+**Clicks land in the wrong place** — run `python3 scripts/selftest.py`. A large
+spread points at a stale cached geometry; call `get_desktop_info` with
+`refresh: true` after changing monitor layout.
+
+**Typed text comes out garbled** — the ASCII keystroke table assumes a US-style
+XKB layout. Text it cannot express is pasted via the clipboard automatically,
+and the previous clipboard contents are restored. In terminals, paste is
+`Ctrl+Shift+V`, so typing may need `delay_ms` raised instead.
+
+**Window tools report "not available"** — run `scripts/setup.sh`, or ask
+Claude to check its setup. On GNOME Wayland this almost always means the
+helper extension is installed but the session has not been restarted since.
+
+## Security
+
+This extension gives Claude direct control of the desktop session: it can see
+everything on screen, including anything visible in a password manager or
+terminal, and can click and type anywhere. Treat it as you would remote desktop
+access.
+
+The three permission toggles are enforced server-side, so turning off input
+control genuinely disables those tools rather than merely hiding them. The GNOME
+helper extension performs no network access and only responds to session-bus
+calls.
+
+## License
+
+MIT

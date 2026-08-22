@@ -1,0 +1,18 @@
+{
+  "uuid": "claude-computer-use@anthropic.com",
+  "name": "Claude Computer Use Helper",
+  "description": "Exposes a private D-Bus interface that lets the Linux Computer Use MCP extension list and control windows. GNOME on Wayland gives applications no window API, so this helper is required for window management. It performs no network access and only responds to calls on the session bus.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
+  "session-modes": [
+    "user"
+  ],
+  "url": "https://github.com/justinslatten/linux-computer-use",
+  "version": 2
+}

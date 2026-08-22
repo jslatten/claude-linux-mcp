@@ -1,0 +1,157 @@
+{
+  "manifest_version": "0.2",
+  "name": "linux-computer-use",
+  "display_name": "Linux Computer Use",
+  "version": "1.0.0",
+  "description": "Control a Linux desktop: screenshots, mouse, keyboard, windows, clipboard, and applications.",
+  "long_description": "Gives Claude the ability to see and control a Linux desktop, closing the gap left by the Windows, macOS, and Android computer-use integrations.\n\nWorks on both Wayland and X11, across GNOME, KDE Plasma, and wlroots compositors (sway, Hyprland). Screen capture uses the XDG desktop portal on modern Wayland sessions, falling back to grim, GNOME Shell, Spectacle, or X11 tools as appropriate. Input is injected through a virtual absolute-positioning device created directly on /dev/uinput, which is compositor-independent and immune to pointer acceleration, so clicks land exactly where they are aimed. ydotool and xdotool are supported as fallbacks.\n\nWindow management on GNOME Wayland requires the bundled GNOME Shell helper extension, since GNOME exposes no window API to applications; KDE needs nothing installed: the server runs scripts inside KWin over D-Bus. sway and Hyprland use their native IPC.",
+  "author": {
+    "name": "Justin Slatten"
+  },
+  "icon": "icon.png",
+  "keywords": [
+    "linux",
+    "computer-use",
+    "desktop",
+    "wayland",
+    "x11",
+    "gnome",
+    "kde",
+    "automation",
+    "accessibility"
+  ],
+  "license": "MIT",
+  "server": {
+    "type": "python",
+    "entry_point": "server/main.py",
+    "mcp_config": {
+      "command": "python3",
+      "args": [
+        "${__dirname}/server/main.py"
+      ],
+      "env": {
+        "PYTHONPATH": "${__dirname}/server",
+        "PYTHONUNBUFFERED": "1",
+        "LCU_ALLOW_INPUT": "${user_config.allow_input}",
+        "LCU_ALLOW_WINDOW_CONTROL": "${user_config.allow_window_control}",
+        "LCU_ALLOW_APP_LAUNCH": "${user_config.allow_app_launch}",
+        "LCU_MAX_IMAGE_DIM": "${user_config.max_image_dimension}",
+        "LCU_INPUT_BACKEND": "${user_config.input_backend}"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "screenshot",
+      "description": "Capture the desktop, a single monitor, or a region as an image."
+    },
+    {
+      "name": "click",
+      "description": "Click at desktop coordinates with any mouse button, once or multiple times."
+    },
+    {
+      "name": "move_mouse",
+      "description": "Move the pointer without clicking, to trigger hover states."
+    },
+    {
+      "name": "drag",
+      "description": "Press, drag, and release the mouse between two points."
+    },
+    {
+      "name": "scroll",
+      "description": "Scroll the wheel in any direction, optionally over a target."
+    },
+    {
+      "name": "type_text",
+      "description": "Type literal text at the keyboard focus."
+    },
+    {
+      "name": "press_keys",
+      "description": "Press key combinations such as ctrl+s or alt+Tab."
+    },
+    {
+      "name": "get_desktop_info",
+      "description": "Report desktop geometry, monitors, session type, and active backends."
+    },
+    {
+      "name": "setup",
+      "description": "Set up, install, repair, or diagnose the extension and its desktop dependencies; finishes the parts that need no root."
+    },
+    {
+      "name": "list_windows",
+      "description": "List open windows with titles, applications, positions, and sizes."
+    },
+    {
+      "name": "control_window",
+      "description": "Focus, close, move, resize, minimize, maximize, or fullscreen a window."
+    },
+    {
+      "name": "clipboard",
+      "description": "Read from or write to the system clipboard."
+    },
+    {
+      "name": "list_applications",
+      "description": "List installed desktop applications."
+    },
+    {
+      "name": "launch_application",
+      "description": "Launch an application, or open a file or URL with its default handler."
+    },
+    {
+      "name": "notify",
+      "description": "Show a desktop notification."
+    },
+    {
+      "name": "wait",
+      "description": "Pause between actions while the desktop settles."
+    }
+  ],
+  "tools_generated": false,
+  "user_config": {
+    "allow_input": {
+      "type": "boolean",
+      "title": "Allow mouse and keyboard control",
+      "description": "Let Claude move the pointer, click, and type. Turn this off for a screenshot-only, read-only setup.",
+      "default": true,
+      "required": false
+    },
+    "allow_window_control": {
+      "type": "boolean",
+      "title": "Allow window management",
+      "description": "Let Claude focus, move, resize, and close windows.",
+      "default": true,
+      "required": false
+    },
+    "allow_app_launch": {
+      "type": "boolean",
+      "title": "Allow launching applications",
+      "description": "Let Claude start applications and open files or URLs.",
+      "default": true,
+      "required": false
+    },
+    "max_image_dimension": {
+      "type": "number",
+      "title": "Maximum screenshot dimension",
+      "description": "Screenshots are downscaled so their longest side does not exceed this many pixels. Lower values cost fewer tokens; higher values make small text readable.",
+      "default": 1400,
+      "min": 400,
+      "max": 4096,
+      "required": false
+    },
+    "input_backend": {
+      "type": "string",
+      "title": "Input backend",
+      "description": "Which input injection method to use. 'auto' prefers the built-in uinput device, then ydotool, then xdotool.",
+      "default": "auto",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "linux"
+    ],
+    "runtimes": {
+      "python": ">=3.9"
+    }
+  }
+}
