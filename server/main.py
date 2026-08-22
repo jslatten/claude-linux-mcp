@@ -6,6 +6,7 @@ Supports Wayland and X11 across GNOME, KDE, and wlroots compositors.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -67,6 +68,7 @@ ALLOW_INPUT = _env_flag("LCU_ALLOW_INPUT", True)
 ALLOW_WINDOW_CONTROL = _env_flag("LCU_ALLOW_WINDOW_CONTROL", True)
 ALLOW_APP_LAUNCH = _env_flag("LCU_ALLOW_APP_LAUNCH", True)
 MAX_IMAGE_DIM = _env_int("LCU_MAX_IMAGE_DIM", 1400)
+MAX_IMAGE_PIXELS = _env_int("LCU_MAX_IMAGE_PIXELS", 800_000)
 INPUT_BACKEND = os.environ.get("LCU_INPUT_BACKEND", "auto").strip().lower() or "auto"
 ACTION_PAUSE = float(os.environ.get("LCU_ACTION_PAUSE", "0.15") or 0.15)
 
@@ -92,20 +94,50 @@ def _require_input() -> None:
         )
 
 
-def _image_content(path: str) -> list[dict]:
-    """Downscale, encode, and clean up a capture."""
-    scaled, factor = screenshot.resize_to_max(path, MAX_IMAGE_DIM)
+def _fit_scale(width: int, height: int) -> float:
+    """Scale that satisfies both the longest-side and total-pixel caps.
+
+    The pixel cap matters because clamping only the longest side makes cost
+    depend on aspect ratio. On a 4768x1440 desktop the whole thing fits in
+    1400x423, but a single 2560x1440 monitor becomes 1400x788 - so cropping
+    to one screen produced an image with 1.9x more pixels than capturing
+    both, which is the opposite of what cropping is for.
+    """
+    by_dim = MAX_IMAGE_DIM / max(width, height, 1)
+    by_area = math.sqrt(MAX_IMAGE_PIXELS / max(width * height, 1))
+    return min(1.0, by_dim, by_area)
+
+
+def _image_content(path: str, origin: tuple[int, int] = (0, 0)) -> list[dict]:
+    """Downscale, encode, and clean up a capture.
+
+    origin is this image's top-left in desktop coordinates. It is not
+    cosmetic: a crop of the right-hand monitor starts at desktop x=2208, and
+    a note that omits the offset leaves every coordinate read off the image
+    wrong by that much, in a way that looks like a mis-aimed click rather
+    than a bad conversion.
+    """
+    src_w, src_h = screenshot.image_size(path)
+    target_dim = max(1, round(max(src_w, src_h) * _fit_scale(src_w, src_h)))
+    scaled, factor = screenshot.resize_to_max(path, target_dim)
     data = screenshot.encode_base64(scaled)
     width, height = screenshot.image_size(scaled)
     desk = geometry.get_desktop()
+    ox, oy = origin
 
-    note = (
-        f"Screenshot {width}x{height}"
-        + (f" (downscaled {factor:.2f}x from {desk.width}x{desk.height})"
-           if factor < 1.0 else "")
-        + f". Use full-resolution coordinates in the {desk.width}x{desk.height} "
-        "desktop space when clicking."
-    )
+    note = f"Screenshot {width}x{height}"
+    if factor < 1.0:
+        note += f", downscaled {factor:.3f}x from {src_w}x{src_h}"
+    #: With no downscaling the division is just noise, so drop it - but the
+    #: crop offset still has to be stated or the coordinates come out wrong.
+    div = "" if factor >= 1.0 else f"/{factor:.3f}"
+    if (ox, oy) != (0, 0) or (src_w, src_h) != (desk.width, desk.height):
+        note += (f", cropped from desktop ({ox}, {oy}). Desktop coords: "
+                 f"x = {ox} + ix{div}, y = {oy} + iy{div}")
+    elif factor < 1.0:
+        note += f". Desktop coords: x = ix{div}, y = iy{div}"
+    note += (f". Click using desktop coordinates in the "
+             f"{desk.width}x{desk.height} desktop space.")
 
     screenshot.cleanup(path)
     if scaled != path:
@@ -164,6 +196,7 @@ def tool_screenshot(monitor: str | None = None, region: dict | None = None):
             raise ToolError(f"Unknown monitor {monitor!r}. Available: {names}")
         box = (match.x, match.y, match.width, match.height)
 
+    origin = (0, 0)
     if box:
         try:
             cropped = screenshot.crop(path, box)
@@ -172,9 +205,10 @@ def tool_screenshot(monitor: str | None = None, region: dict | None = None):
             raise ToolError(str(exc)) from exc
         screenshot.cleanup(path)
         path = cropped
+        origin = (box[0], box[1])
 
     log(f"screenshot via {backend}")
-    return _image_content(path)
+    return _image_content(path, origin)
 
 
 @server.tool(
@@ -201,12 +235,62 @@ def tool_screenshot(monitor: str | None = None, region: dict | None = None):
     },
     annotations={"title": "Click"},
 )
+def _click_context(x: int, y: int) -> str:
+    """Describe what a click at (x, y) actually landed on.
+
+    Reporting success unconditionally made a click on empty desktop, or on
+    the wrong monitor, read identically to one that worked - the only way to
+    tell them apart was another screenshot. Naming the window under the point
+    and the window that ended up focused turns that into a text check.
+
+    Diagnostics must never break the click itself, so every failure here is
+    swallowed and simply produces no suffix.
+    """
+    def short(win: dict) -> str:
+        #: Browser tab titles run past 100 characters; the point here is to
+        #: identify the window, not to reproduce its caption.
+        title = str(win.get("title", "?"))
+        return title if len(title) <= 48 else title[:47] + "…"
+
+    try:
+        wins = windows.list_windows()
+    except Exception:  # noqa: BLE001 - see docstring
+        return ""
+
+    under = [
+        w for w in wins
+        if not w.get("minimized")
+        and w.get("x", 0) <= x < w.get("x", 0) + w.get("width", 0)
+        and w.get("y", 0) <= y < w.get("y", 0) + w.get("height", 0)
+    ]
+    focused = next((w for w in wins if w.get("focused")), None)
+
+    if not under:
+        return " - landed on empty desktop, no window at that point"
+
+    #: Several windows can contain the point. Only stacking order says which
+    #: one a click reaches; picking the first match instead reported the
+    #: bottom window of a five-deep stack as confidently as a real hit.
+    ranked = sorted(under, key=lambda w: w.get("stack", -1), reverse=True)
+    hit = ranked[0]
+    if len(under) > 1 and hit.get("stack", -1) < 0:
+        #: Backends other than KWin do not report stacking order, so say the
+        #: point is ambiguous rather than name an arbitrary window.
+        names = ", ".join(f'"{short(w)}"' for w in under[:3])
+        return f" - {len(under)} windows overlap that point ({names}); cannot tell which is on top"
+
+    desc = f' - on "{short(hit)}" ({hit.get("app", "?")})'
+    if focused is not None and focused is not hit:
+        desc += f'; keyboard focus is on "{short(focused)}"'
+    return desc
+
+
 def tool_click(x: int, y: int, button: str = "left", count: int = 1):
     _require_input()
     input_backend.click(int(x), int(y), button=button, count=int(count))
     time.sleep(ACTION_PAUSE)
     label = {1: "Clicked", 2: "Double-clicked", 3: "Triple-clicked"}.get(count, "Clicked")
-    return f"{label} {button} button at ({x}, {y})"
+    return f"{label} {button} button at ({x}, {y}){_click_context(int(x), int(y))}"
 
 
 @server.tool(
@@ -449,15 +533,49 @@ def tool_setup(apply: bool = False):
 
 @server.tool(
     "list_windows",
-    "List open windows with their titles, applications, positions, and sizes.",
-    {"type": "object", "properties": {}},
+    "List open windows with their titles, applications, positions, and sizes. "
+    "Pass a query to list only the windows you care about.",
+    {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Case-insensitive substring matched against the "
+                               "window title and application name.",
+            },
+            "limit": {
+                "type": "integer", "default": 20, "minimum": 1, "maximum": 200,
+            },
+        },
+    },
     annotations={"readOnlyHint": True, "title": "List windows"},
 )
-def tool_list_windows():
+def tool_list_windows(query: str | None = None, limit: int = 20):
     try:
-        return {"windows": windows.list_windows()}
+        found = windows.list_windows()
     except windows.WindowError as exc:
         raise ToolError(str(exc)) from exc
+
+    total = len(found)
+    if query:
+        needle = query.lower()
+        found = [
+            w for w in found
+            if needle in str(w.get("title", "")).lower()
+            or needle in str(w.get("app", "")).lower()
+        ]
+    matched = len(found)
+    found = found[:max(1, int(limit))]
+
+    result = {"windows": found, "count": len(found)}
+    #: Only mention the wider totals when they differ, so the common case
+    #: does not pay for numbers that add nothing.
+    if matched != total:
+        result["matched"] = matched
+        result["total_open"] = total
+    elif len(found) != total:
+        result["total_open"] = total
+    return result
 
 
 @server.tool(
@@ -535,19 +653,37 @@ def tool_clipboard(action: str, text: str | None = None):
 
 @server.tool(
     "list_applications",
-    "List installed desktop applications, optionally filtered by a search term.",
+    "List installed desktop applications, optionally filtered by a search term. "
+    "Pass a query whenever you can - an unfiltered list is long.",
     {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Filter by name or description"},
-            "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
+            "limit": {"type": "integer", "default": 25, "minimum": 1, "maximum": 500},
+            "detail": {
+                "type": "string", "enum": ["summary", "full"], "default": "summary",
+                "description": "summary gives id, name, and description - enough to "
+                               "launch anything. full adds exec and categories.",
+            },
         },
     },
     annotations={"readOnlyHint": True, "title": "List applications"},
 )
-def tool_list_applications(query: str | None = None, limit: int = 50):
+def tool_list_applications(query: str | None = None, limit: int = 25,
+                           detail: str = "summary"):
     found = apps.list_apps(query, int(limit))
-    return {"count": len(found), "applications": found}
+    if detail != "full":
+        #: exec and categories are roughly two thirds of the payload and are
+        #: never needed to launch something - launch_application takes a name
+        #: or a desktop id, both of which survive here.
+        found = [
+            {k: v for k, v in app.items() if k in ("id", "name", "comment")}
+            for app in found
+        ]
+    result = {"count": len(found), "applications": found}
+    if len(found) >= int(limit):
+        result["note"] = "List truncated at limit; narrow with 'query'."
+    return result
 
 
 @server.tool(

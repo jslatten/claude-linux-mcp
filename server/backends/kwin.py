@@ -182,8 +182,18 @@ def _await_result(bus: dbus_lite.Bus, deadline: float) -> str:
 _REAL_WINDOW = ("(w.normalWindow || w.dialog) && !w.specialWindow "
                 "&& !w.deleted && !w.skipTaskbar")
 
+#: workspace.stackingOrder runs bottom to top, so a window's index in it says
+#: which of several overlapping windows a click at a point would actually
+#: reach. windowList() is not ordered that way, so without this a point inside
+#: five stacked windows resolves to whichever one the list happened to yield.
 _LIST_BODY = """
 var all = __listWindows();
+var stack = ("stackingOrder" in workspace && workspace.stackingOrder)
+    ? workspace.stackingOrder : [];
+var __stackIndex = function(win) {
+    for (var s = 0; s < stack.length; s++) { if (stack[s] === win) return s; }
+    return -1;
+};
 var out = [];
 for (var i = 0; i < all.length; i++) {
     var w = all[i];
@@ -198,6 +208,7 @@ for (var i = 0; i < all.length; i++) {
         minimized: !!w.minimized,
         maximized: w.maximizeMode === 3,
         fullscreen: !!w.fullScreen,
+        stack: __stackIndex(w),
     });
 }
 return {windows: out, virtual: Object.assign({}, workspace.virtualScreenSize)};

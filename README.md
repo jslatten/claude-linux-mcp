@@ -246,7 +246,7 @@ python3 scripts/test-wayland-toplevel.py
 | Tool | Purpose |
 |---|---|
 | `screenshot` | Capture the desktop, one monitor, or a region |
-| `click` | Click at desktop coordinates, single/double/triple, any button |
+| `click` | Click at desktop coordinates, single/double/triple, any button; names the window it hit |
 | `move_mouse` | Move the pointer without clicking |
 | `drag` | Press, drag, and release between two points |
 | `scroll` | Scroll in any direction, optionally over a target |
@@ -254,10 +254,10 @@ python3 scripts/test-wayland-toplevel.py
 | `press_keys` | Key combinations like `ctrl+s`, `alt+Tab`, `ctrl+a Delete` |
 | `get_desktop_info` | Geometry, monitors, session type, active backends |
 | `setup` | Report install state and finish the parts that need no root |
-| `list_windows` | Open windows with titles, apps, positions |
+| `list_windows` | Open windows with titles, apps, positions; filterable by `query` |
 | `control_window` | Focus, close, move, resize, minimize, maximize, fullscreen |
 | `clipboard` | Read and write the system clipboard |
-| `list_applications` | Installed desktop applications |
+| `list_applications` | Installed desktop applications, filterable by `query` |
 | `launch_application` | Start an app, or open a file or URL |
 | `notify` | Show a desktop notification |
 | `wait` | Pause while the desktop settles |
@@ -274,6 +274,17 @@ Desktop size is measured from an actual screenshot rather than a display API, so
 the pixel grid Claude reasons about is exactly the grid the pointer moves in,
 even under fractional scaling where logical and framebuffer geometry disagree.
 
+When you capture a single monitor or a region, the response also states where
+that crop starts in desktop space and gives the conversion back, because a crop
+of a right-hand monitor begins at a non-zero `x` and coordinates read straight
+off the image would otherwise be wrong by that offset.
+
+Screenshots obey two caps: a longest-side limit and a total-pixel limit. The
+second exists because clamping only the long side makes cost depend on shape —
+on a 4768x1440 desktop the whole thing fits in 1400x423, while one 2560x1440
+monitor became 1400x788, so cropping to a single screen cost nearly twice as
+much as capturing both.
+
 ## Settings
 
 Configurable in Claude Desktop's extension settings, or by environment variable
@@ -285,6 +296,7 @@ when running the server directly:
 | Allow window management | `LCU_ALLOW_WINDOW_CONTROL` | `true` | |
 | Allow launching applications | `LCU_ALLOW_APP_LAUNCH` | `true` | |
 | Maximum screenshot dimension | `LCU_MAX_IMAGE_DIM` | `1400` | Lower costs fewer tokens; higher keeps small text legible |
+| Maximum screenshot pixels | `LCU_MAX_IMAGE_PIXELS` | `800000` | Second cap, applied with the dimension limit; keeps cost independent of aspect ratio |
 | Input backend | `LCU_INPUT_BACKEND` | `auto` | `auto`, `uinput`, `ydotool`, or `xdotool` |
 
 ## Troubleshooting

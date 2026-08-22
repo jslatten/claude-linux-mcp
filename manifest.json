@@ -36,7 +36,8 @@
         "LCU_ALLOW_WINDOW_CONTROL": "${user_config.allow_window_control}",
         "LCU_ALLOW_APP_LAUNCH": "${user_config.allow_app_launch}",
         "LCU_MAX_IMAGE_DIM": "${user_config.max_image_dimension}",
-        "LCU_INPUT_BACKEND": "${user_config.input_backend}"
+        "LCU_INPUT_BACKEND": "${user_config.input_backend}",
+        "LCU_MAX_IMAGE_PIXELS": "${user_config.max_image_pixels}"
       }
     }
   },
@@ -136,6 +137,15 @@
       "default": 1400,
       "min": 400,
       "max": 4096,
+      "required": false
+    },
+    "max_image_pixels": {
+      "type": "number",
+      "title": "Maximum screenshot pixels",
+      "description": "A second cap on total pixels, applied alongside the dimension limit. Without it cost depends on shape: on a wide multi-monitor desktop, cropping to one screen produced a squarer image with more pixels than capturing everything.",
+      "default": 800000,
+      "min": 100000,
+      "max": 8000000,
       "required": false
     },
     "input_backend": {

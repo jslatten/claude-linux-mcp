@@ -49,7 +49,7 @@ KNOWN_TOOLS = (
     "ydotool", "wtype", "dotool", "xdotool", "kdotool", "wmctrl", "xprop",
     "xrandr", "wl-copy", "wl-paste", "xclip", "xsel", "notify-send",
     "gdbus", "qdbus", "qdbus6", "busctl", "gio", "gtk-launch", "xdg-open",
-    "gsettings", "gnome-extensions",
+    "gsettings", "gnome-extensions", "kreadconfig5", "kreadconfig6",
 )
 
 
@@ -158,10 +158,40 @@ def gnome_helper_available() -> bool:
     return proc.returncode == 0 and b"ListWindows" in proc.stdout
 
 
+@functools.lru_cache(maxsize=1)
+def focus_policy() -> str | None:
+    """How the window manager hands out keyboard focus, if we can tell.
+
+    Worth one line in the diagnostics because "the text went to the wrong
+    window" looks the same whether the cause is focus-follows-mouse, focus
+    stealing prevention, or a click that simply missed - and only the first
+    is visible from here.
+    """
+    de = desktop()
+    if de == KDE:
+        for tool in ("kreadconfig6", "kreadconfig5"):
+            if not has(tool):
+                continue
+            proc = run([tool, "--file", "kwinrc", "--group", "Windows",
+                        "--key", "FocusPolicy"], timeout=5)
+            if proc.returncode == 0:
+                #: An unset key means KWin's compiled-in default rather than
+                #: "unknown", so report the default rather than nothing.
+                return proc.stdout.decode("utf-8", "replace").strip() or "ClickToFocus"
+        return None
+    if de == GNOME and has("gsettings"):
+        proc = run(["gsettings", "get", "org.gnome.desktop.wm.preferences",
+                    "focus-mode"], timeout=5)
+        if proc.returncode == 0:
+            return proc.stdout.decode("utf-8", "replace").strip().strip("'") or None
+    return None
+
+
 def invalidate() -> None:
     """Drop cached detection, e.g. after the session environment is refreshed."""
     for fn in (session_type, desktop, available_tools, uinput_writable,
-               ydotool_socket, gnome_shell_version, gnome_helper_available):
+               ydotool_socket, gnome_shell_version, gnome_helper_available,
+               focus_policy):
         fn.cache_clear()
 
 
@@ -169,6 +199,7 @@ def summary() -> dict:
     return {
         "session_type": session_type(),
         "desktop": desktop(),
+        "focus_policy": focus_policy(),
         "gnome_shell_version": gnome_shell_version(),
         "gnome_helper_extension": gnome_helper_available(),
         "uinput_writable": uinput_writable(),
