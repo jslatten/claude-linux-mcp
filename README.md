@@ -199,7 +199,7 @@ need nothing extra either.
 scripts/build.sh
 ```
 
-This produces `dist/linux-computer-use-1.0.0.mcpb`. Install it by dragging the
+This produces `dist/linux-computer-use-1.1.0.mcpb`. Install it by dragging the
 file onto Claude Desktop's **Settings → Extensions** pane.
 
 To use it with Claude Code instead:
