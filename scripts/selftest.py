@@ -148,6 +148,11 @@ def drive(window):
     state["targets_sent"] = len(targets)
 
     time.sleep(0.3)
+    #: Only keys that arrive from here on belong to this check. The window
+    #: collects every printable key it sees, so anything the desktop delivered
+    #: during the click phase - a stray repeat, a leftover from a previous
+    #: run - would otherwise be compared against the sample and fail it.
+    state["typed"] = ""
     try:
         input_backend.type_text(TYPE_SAMPLE, delay=0.02)
     except Exception as exc:  # noqa: BLE001

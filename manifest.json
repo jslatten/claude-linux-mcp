@@ -2,7 +2,7 @@
   "manifest_version": "0.2",
   "name": "linux-computer-use",
   "display_name": "Linux Computer Use",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Control a Linux desktop: screenshots, mouse, keyboard, windows, clipboard, and applications.",
   "long_description": "Gives Claude the ability to see and control a Linux desktop, closing the gap left by the Windows, macOS, and Android computer-use integrations.\n\nWorks on both Wayland and X11, across GNOME, KDE Plasma, and wlroots compositors (sway, Hyprland). Screen capture uses the XDG desktop portal on modern Wayland sessions, falling back to grim, GNOME Shell, Spectacle, or X11 tools as appropriate. Input is injected through a virtual absolute-positioning device created directly on /dev/uinput, which is compositor-independent and immune to pointer acceleration, so clicks land exactly where they are aimed. ydotool and xdotool are supported as fallbacks.\n\nWindow management on GNOME Wayland requires the bundled GNOME Shell helper extension, since GNOME exposes no window API to applications; KDE needs nothing installed: the server runs scripts inside KWin over D-Bus. sway and Hyprland use their native IPC.",
   "author": {
