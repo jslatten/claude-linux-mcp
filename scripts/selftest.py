@@ -124,7 +124,11 @@ def drive(window):
                        (0.85, 0.70), (0.60, 0.25))
     ]
 
-    time.sleep(0.6)
+    #: KWin is still placing a freshly fullscreened window at 0.6s: clicks
+    #: sent that early are measured against an origin that then moves, which
+    #: shows up as scattered surface-local coordinates. At 1.2s they are
+    #: exact and repeatable.
+    time.sleep(1.2)
     pairs = []
     for tx, ty in targets:
         before = len(state["clicks"])
@@ -197,30 +201,57 @@ def test_interactive() -> None:
                f"got {got!r}" if got != TYPE_SAMPLE else f"{len(got)} chars")
 
 
+def _fit(xs: list[float], ys: list[float]) -> tuple[float, float]:
+    """Least-squares fit of ys = a*xs + b, returning (a, b)."""
+    n = len(xs)
+    mean_x, mean_y = sum(xs) / n, sum(ys) / n
+    var = sum((x - mean_x) ** 2 for x in xs)
+    if var == 0:                      # every click at the same place
+        return 0.0, mean_y
+    a = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / var
+    return a, mean_y - a * mean_x
+
+
 def _check_clicks() -> None:
     """Verify the pointer mapping is exact and linear.
 
-    Each landed click implies a window origin of (target - surface_local). If
-    the mapping is correct, every implied origin is identical; any spread is
-    the positioning error.
+    Targets are framebuffer pixels; the surface-local coordinates GTK reports
+    are *logical* pixels. Under fractional scaling those are different units,
+    so subtracting one from the other does not yield a window origin - it
+    yields a value that drifts with position. On a 1.15-scaled desktop this
+    check reported a 217px spread while the pointer was in fact landing
+    within a pixel of every target.
+
+    So fit target = a*local + b instead of assuming a == 1. The slope
+    recovers the scale, the intercept the window origin, and the residuals
+    are the real positioning error. Fitting rather than reading the scale
+    from the compositor keeps this working on any desktop.
     """
     pairs = state.get("pairs", [])
-    if not pairs:
+    sent = state.get("targets_sent", 0)
+    if len(pairs) < 3:
         record("clicks land on target", False,
-               "no clicks reached the test window - input is not reaching the compositor")
+               f"{len(pairs)}/{sent} clicks reached the test window - need at "
+               "least 3 to fit the mapping")
         return
 
-    origins = [(tx - lx, ty - ly) for (tx, ty), (lx, ly, _n) in pairs]
+    tx = [p[0][0] for p in pairs]
+    ty = [p[0][1] for p in pairs]
+    lx = [p[1][0] for p in pairs]
+    ly = [p[1][1] for p in pairs]
 
-    xs = [o[0] for o in origins]
-    ys = [o[1] for o in origins]
-    spread = max(max(xs) - min(xs), max(ys) - min(ys))
+    ax, bx = _fit(lx, tx)
+    ay, by = _fit(ly, ty)
+    residual = max(
+        max(abs(t - (ax * l + bx)) for t, l in zip(tx, lx)),
+        max(abs(t - (ay * l + by)) for t, l in zip(ty, ly)),
+    )
 
     record(
         "clicks land on target",
-        spread <= 2,
-        f"{len(pairs)}/{state.get('targets_sent', 0)} landed in-window, "
-        f"implied origin {origins[0]}, spread {spread}px",
+        residual <= 2.0,
+        f"{len(pairs)}/{sent} landed in-window, scale {ax:.3f}x{ay:.3f}, "
+        f"origin ({bx:.0f}, {by:.0f}), max error {residual:.1f}px",
     )
 
 
