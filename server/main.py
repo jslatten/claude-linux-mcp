@@ -28,7 +28,7 @@ from backends import apps, clipboard, input as input_backend, notify, screenshot
 from backends import keymap  # noqa: E402
 from mcp_server import MCPServer, ToolError, log  # noqa: E402
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 
 # ------------------------------------------------------------------- settings
 
