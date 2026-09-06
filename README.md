@@ -132,8 +132,29 @@ minimal environment in which `~/.local/bin` is not searched.
 The `.mcpb` format has no post-install hook, so an extension cannot provision
 itself at install time. The next best thing is built in: after installing the
 bundle, ask Claude to **"check your setup"**. The `setup` tool reports every
-component and, with `apply: true`, runs `scripts/setup.sh` for everything that
-does not need root — then hands back the exact commands you still have to run.
+component and, with `apply: true`, runs `scripts/setup.sh` — helper packages,
+`/dev/uinput` access, and the GNOME Shell helper extension — then hands back
+whatever is left for you to do.
+
+You do not have to ask, either. Every tool that depends on one of those
+components checks, when it fails, whether a missing dependency is the reason.
+If it is, the failure comes back as an explanation instead: what is missing,
+that Claude is about to install it, and — when the fix needs root — that a
+password dialog is about to appear on your screen. Claude tells you before
+running anything, and a desktop notification says the same thing, so an
+unexpected polkit prompt is never the first you hear of it.
+
+Root steps go through `pkexec` rather than `sudo`: the server has no terminal,
+so `sudo` has nowhere to ask for a password, while `pkexec` hands the prompt to
+your desktop's own authentication agent. Everything the whole run needs is
+requested in a single prompt. Declining is a normal outcome — the commands come
+back in `manual_steps` for you to run yourself. Turning off **Install missing
+dependencies automatically** in the extension settings makes that the only
+behaviour: Claude will report and explain, never install.
+
+The GNOME helper extension needs no password, but GNOME Shell only loads new
+extensions at login, so window management there starts working after you log
+out and back in. Nothing to type afterwards.
 
 Steps 1 and 2 below are what `setup.sh` automates; they are documented here for
 anyone who would rather do it by hand.
@@ -308,6 +329,7 @@ when running the server directly:
 | Allow mouse and keyboard control | `LCU_ALLOW_INPUT` | `true` | Off gives a read-only, screenshot-only setup |
 | Allow window management | `LCU_ALLOW_WINDOW_CONTROL` | `true` | |
 | Allow launching applications | `LCU_ALLOW_APP_LAUNCH` | `true` | |
+| Install missing dependencies automatically | `LCU_ALLOW_INSTALL` | `true` | Off reports what is missing and the commands to fix it, and installs nothing |
 | Maximum screenshot dimension | `LCU_MAX_IMAGE_DIM` | `1400` | Lower costs fewer tokens; higher keeps small text legible |
 | Maximum screenshot pixels | `LCU_MAX_IMAGE_PIXELS` | `800000` | Second cap, applied with the dimension limit; keeps cost independent of aspect ratio |
 | Input backend | `LCU_INPUT_BACKEND` | `auto` | `auto`, `uinput`, `ydotool`, or `xdotool` |

@@ -35,6 +35,7 @@
         "LCU_ALLOW_INPUT": "${user_config.allow_input}",
         "LCU_ALLOW_WINDOW_CONTROL": "${user_config.allow_window_control}",
         "LCU_ALLOW_APP_LAUNCH": "${user_config.allow_app_launch}",
+        "LCU_ALLOW_INSTALL": "${user_config.allow_install}",
         "LCU_MAX_IMAGE_DIM": "${user_config.max_image_dimension}",
         "LCU_INPUT_BACKEND": "${user_config.input_backend}",
         "LCU_MAX_IMAGE_PIXELS": "${user_config.max_image_pixels}"
@@ -76,7 +77,7 @@
     },
     {
       "name": "setup",
-      "description": "Set up, install, repair, or diagnose the extension and its desktop dependencies; finishes the parts that need no root."
+      "description": "Set up, install, repair, or diagnose the extension and its desktop dependencies, including packages, /dev/uinput access, and the GNOME Shell helper."
     },
     {
       "name": "list_windows",
@@ -127,6 +128,13 @@
       "type": "boolean",
       "title": "Allow launching applications",
       "description": "Let Claude start applications and open files or URLs.",
+      "default": true,
+      "required": false
+    },
+    "allow_install": {
+      "type": "boolean",
+      "title": "Install missing dependencies automatically",
+      "description": "Let Claude install what desktop control needs - helper packages, /dev/uinput access, and the GNOME Shell helper extension - when a tool fails because something is missing. Steps that need root ask for your password through your desktop's standard prompt. Turn this off to be given the commands to run yourself instead.",
       "default": true,
       "required": false
     },

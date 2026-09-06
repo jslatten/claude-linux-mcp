@@ -25,6 +25,7 @@ PRIVATE_BIN="$STATE_DIR/bin"
 
 ASSUME_YES=0
 USE_SUDO=1
+GUI_SUDO=0
 DRY_RUN=0
 FORCE=0
 DO_PACKAGES=1
@@ -37,8 +38,12 @@ usage() {
 Usage: scripts/setup.sh [options]
 
   -y, --yes             Never prompt; assume yes.
-      --no-sudo         Never invoke sudo. Steps needing root are printed
+      --no-sudo         Never ask for root. Steps needing root are printed
                         as commands for you to run instead.
+      --gui-sudo        Obtain root through pkexec, which asks the desktop's
+                        polkit agent for a password. Used when the MCP server
+                        runs this script: it has no terminal, so sudo could
+                        never prompt.
       --dry-run         Show what would happen and change nothing.
       --force           Reinstall components that already look fine.
       --skip-packages   Do not touch the distro package manager.
@@ -54,6 +59,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -y|--yes)          ASSUME_YES=1 ;;
         --no-sudo)         USE_SUDO=0 ;;
+        --gui-sudo)        GUI_SUDO=1 ;;
         --dry-run)         DRY_RUN=1 ;;
         --force)           FORCE=1 ;;
         --skip-packages)   DO_PACKAGES=0 ;;
@@ -176,19 +182,44 @@ info "state dir  $STATE_DIR"
 
 # ---------------------------------------------------------------------- sudo
 
+# How to become root. pkexec is preferred under --gui-sudo because it puts the
+# password prompt on the desktop; sudo can only read one from a terminal, and
+# the MCP server that drives this script has none.
 SUDO=""
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=""
-elif [ "$USE_SUDO" = 1 ] && have sudo; then
-    SUDO="sudo"
+elif [ "$USE_SUDO" = 1 ]; then
+    if [ "$GUI_SUDO" = 1 ] && have pkexec; then
+        SUDO="pkexec"
+    elif have sudo && { [ "$GUI_SUDO" != 1 ] || [ -t 0 ]; }; then
+        # Under --gui-sudo, sudo is only useful if there is a terminal to read
+        # a password from; otherwise it would hang or fail on every step.
+        SUDO="sudo"
+    elif have pkexec; then
+        SUDO="pkexec"
+    fi
+fi
+
+if [ "$SUDO" = "pkexec" ] && [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+    # With no session there is nothing for the polkit agent to draw on, and
+    # pkexec would fail after a long wait rather than immediately.
+    SUDO=""
 fi
 
 #: Run a command as root, or record it for the user when we cannot.
+#:
+#: A refused password dialog is not an error to abort on - it is a decision,
+#: and the command belongs in the summary so the user can run it later.
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then
         run "$@"
     elif [ -n "$SUDO" ]; then
-        run sudo "$@"
+        if run "$SUDO" "$@"; then
+            return 0
+        fi
+        warn "$SUDO failed or was declined: $*"
+        pend "run as root: $*"
+        return 1
     else
         pend "run as root: $*"
         warn "needs root, deferred: $*"
@@ -198,41 +229,20 @@ as_root() {
 
 # ------------------------------------------------------------------ packages
 
-# Package names differ per family; a name that does not exist on a given
-# release must not abort the run, so packages are installed one at a time and
-# individual failures are tolerated.
-pkg_install() {
-    local pkgs=("$@")
-    [ ${#pkgs[@]} -eq 0 ] && return 0
-    case "$FAMILY" in
-        debian) as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${pkgs[@]}" ;;
-        fedora) if have dnf; then as_root dnf install -y "${pkgs[@]}"; else as_root yum install -y "${pkgs[@]}"; fi ;;
-        arch)   as_root pacman -S --needed --noconfirm "${pkgs[@]}" ;;
-        suse)   as_root zypper --non-interactive install -y "${pkgs[@]}" ;;
-        alpine) as_root apk add "${pkgs[@]}" ;;
-        *)      return 1 ;;
-    esac
-}
-
-#: Install packages, retrying individually so one unknown name cannot block the rest.
-pkg_install_besteffort() {
-    local pkgs=("$@") p
-    [ ${#pkgs[@]} -eq 0 ] && return 0
-    if pkg_install "${pkgs[@]}" 2>/dev/null; then
-        return 0
+# Installing goes through scripts/install-packages.sh, which runs as root and
+# handles the per-family command, the index refresh, and tolerating a package
+# name that does not exist on this release. Keeping it in one root command
+# matters under pkexec, where every separate command is another password
+# dialog.
+pkg_install_all() {
+    local script="$ROOT/scripts/install-packages.sh"
+    if [ ! -f "$script" ]; then
+        warn "scripts/install-packages.sh is missing"
+        pend "install packages: $*"
+        return 1
     fi
-    for p in "${pkgs[@]}"; do
-        pkg_install "$p" >/dev/null 2>&1 || warn "package not available here: $p"
-    done
-}
-
-pkg_refresh() {
-    case "$FAMILY" in
-        debian) as_root apt-get update -qq ;;
-        suse)   as_root zypper --non-interactive refresh ;;
-        alpine) as_root apk update ;;
-        *) return 0 ;;
-    esac
+    [ -x "$script" ] || chmod +x "$script" 2>/dev/null || true
+    as_root "$script" "$FAMILY" "$@"
 }
 
 #: Map a logical dependency to this distro's package name. Empty means the
@@ -356,9 +366,12 @@ install_runtime_packages() {
     fi
 
     info "missing: ${pkgs[*]}"
+    if [ "$SUDO" = "pkexec" ]; then
+        info "a password dialog will appear - that prompt is this installation"
+    fi
     if [ -z "$SUDO" ] && [ "$(id -u)" -ne 0 ]; then
         pend "install packages: ${pkgs[*]}"
-        warn "no sudo available; listed in the summary below"
+        warn "no way to obtain root here; listed in the summary below"
         return 0
     fi
     if ! confirm "Install these with the system package manager?"; then
@@ -367,10 +380,12 @@ install_runtime_packages() {
         return 0
     fi
 
-    pkg_refresh || true
-    pkg_install_besteffort "${pkgs[@]}"
-    note_change
-    ok "runtime dependencies handled"
+    if pkg_install_all "${pkgs[@]}"; then
+        note_change
+        ok "runtime dependencies handled"
+    else
+        warn "some packages could not be installed; see the summary below"
+    fi
 }
 
 # -------------------------------------------------------------------- uinput
@@ -392,17 +407,19 @@ setup_uinput() {
     [ -x "$rule_script" ] || chmod +x "$rule_script" 2>/dev/null || true
 
     if [ -z "$SUDO" ] && [ "$(id -u)" -ne 0 ]; then
-        pend "sudo $rule_script      # grant /dev/uinput access, then log out and back in"
+        pend "sudo $rule_script $(id -un)      # grant /dev/uinput access, then log out and back in"
         warn "needs root; listed in the summary below"
         return 0
     fi
     if ! confirm "Configure /dev/uinput access (udev rule + 'input' group)?"; then
-        pend "sudo $rule_script"
+        pend "sudo $rule_script $(id -un)"
         skip "declined; listed in the summary below"
         return 0
     fi
 
-    if as_root "$rule_script"; then
+    # Name the user explicitly: pkexec runs the script as root with no record
+    # of who asked, and the rule is useless if it lands on the wrong account.
+    if as_root "$rule_script" "$(id -un)"; then
         note_change
         if ! python3 -c "import os; os.close(os.open('/dev/uinput', os.O_WRONLY))" 2>/dev/null; then
             pend "log out and back in - you were added to the 'input' group"

@@ -6,6 +6,7 @@ Supports Wayland and X11 across GNOME, KDE, and wlroots compositors.
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import sys
@@ -67,6 +68,7 @@ def _env_int(name: str, default: int) -> int:
 ALLOW_INPUT = _env_flag("LCU_ALLOW_INPUT", True)
 ALLOW_WINDOW_CONTROL = _env_flag("LCU_ALLOW_WINDOW_CONTROL", True)
 ALLOW_APP_LAUNCH = _env_flag("LCU_ALLOW_APP_LAUNCH", True)
+ALLOW_INSTALL = _env_flag("LCU_ALLOW_INSTALL", True)
 MAX_IMAGE_DIM = _env_int("LCU_MAX_IMAGE_DIM", 1400)
 MAX_IMAGE_PIXELS = _env_int("LCU_MAX_IMAGE_PIXELS", 800_000)
 INPUT_BACKEND = os.environ.get("LCU_INPUT_BACKEND", "auto").strip().lower() or "auto"
@@ -81,9 +83,50 @@ again afterwards to confirm the result. Coordinates are in desktop pixels with \
 (0,0) at the top-left of the full multi-monitor desktop; screenshots are \
 downscaled for transmission but the coordinates you pass are always in the \
 full-resolution desktop space reported by get_desktop_info.
+
+Parts of this depend on components that are not installed by default. If a \
+tool fails because one is missing, its error says so and tells you what to \
+say to the user before the 'setup' tool installs it - installing can raise a \
+password dialog on their screen, so warn them first rather than surprising \
+them with it.
 """
 
 server = MCPServer("linux-computer-use", VERSION, INSTRUCTIONS)
+
+#: provision consults this before it runs anything that changes the system.
+provision.ALLOW_INSTALL = ALLOW_INSTALL
+
+
+def _needs(component: str):
+    """Turn a failure into setup guidance when a dependency is what is missing.
+
+    The check runs after the attempt, not before it. The setup report is
+    deliberately conservative - it calls input unavailable whenever
+    /dev/uinput is not writable, even on an X11 session where xdotool would
+    have served perfectly well - so refusing up front on that basis would
+    break working desktops. Reacting to a failure that actually happened
+    cannot, and it is the same moment the user needs to be told.
+    """
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except TypeError:
+                # The dispatcher reports these as bad arguments from the
+                # model; a setup hint on top of that only misleads.
+                raise
+            except Exception as exc:  # noqa: BLE001 - re-raised below
+                gap = provision.unmet(component)
+                if gap is None:
+                    raise
+                original = (str(exc) if isinstance(exc, ToolError)
+                            else f"{type(exc).__name__}: {exc}")
+                raise ToolError(
+                    f"{original}\n\n{provision.requirement_message(component, gap)}"
+                ) from exc
+        return wrapper
+    return decorate
 
 
 def _require_input() -> None:
@@ -178,6 +221,7 @@ def _image_content(path: str, origin: tuple[int, int] = (0, 0)) -> list[dict]:
     },
     annotations={"readOnlyHint": True, "title": "Take screenshot"},
 )
+@_needs("screenshot")
 def tool_screenshot(monitor: str | None = None, region: dict | None = None):
     path, backend = screenshot.capture_full()
 
@@ -285,6 +329,7 @@ def _click_context(x: int, y: int) -> str:
     },
     annotations={"title": "Click"},
 )
+@_needs("input")
 def tool_click(x: int, y: int, button: str = "left", count: int = 1):
     _require_input()
     input_backend.click(int(x), int(y), button=button, count=int(count))
@@ -305,6 +350,7 @@ def tool_click(x: int, y: int, button: str = "left", count: int = 1):
     },
     annotations={"title": "Move pointer"},
 )
+@_needs("input")
 def tool_move_mouse(x: int, y: int):
     _require_input()
     input_backend.move(int(x), int(y))
@@ -330,6 +376,7 @@ def tool_move_mouse(x: int, y: int):
     },
     annotations={"title": "Drag"},
 )
+@_needs("input")
 def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left"):
     _require_input()
     input_backend.drag(int(from_x), int(from_y), int(to_x), int(to_y), button=button)
@@ -358,6 +405,7 @@ def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "lef
     },
     annotations={"title": "Scroll"},
 )
+@_needs("input")
 def tool_scroll(direction: str = "down", amount: int = 3,
                 x: int | None = None, y: int | None = None):
     _require_input()
@@ -389,6 +437,7 @@ def tool_scroll(direction: str = "down", amount: int = 3,
     },
     annotations={"title": "Type text"},
 )
+@_needs("input")
 def tool_type_text(text: str, delay_ms: int = 12):
     _require_input()
     note = input_backend.type_text(text, delay=int(delay_ms) / 1000.0)
@@ -422,6 +471,7 @@ def tool_type_text(text: str, delay_ms: int = 12):
     },
     annotations={"title": "Press keys"},
 )
+@_needs("input")
 def tool_press_keys(keys: str, hold_seconds: float | None = None):
     _require_input()
     try:
@@ -490,28 +540,43 @@ def tool_desktop_info(refresh: bool = False):
     "or 'install' computer use, asks why it is not working, or reports that a "
     "tool is unavailable or a permission is missing - and right after the "
     "extension is first installed. Reports every component (input access, screen "
-    "capture, clipboard, window management), installs what can be installed "
-    "without root, and returns the exact commands the user must run themselves.",
+    "capture, clipboard, window management) and, with apply=true, installs what "
+    "is missing: distro packages, /dev/uinput access, and the GNOME Shell helper "
+    "extension. Installing anything that needs root raises a password dialog on "
+    "the user's screen, so tell them it is coming before calling with apply=true. "
+    "Whatever is left over is returned in manual_steps for the user to do.",
     {
         "type": "object",
         "properties": {
             "apply": {
                 "type": "boolean",
-                "description": "Install what can be installed without root, "
-                               "which today means the GNOME Shell helper "
-                               "extension. Leave false to only report the "
-                               "current state.",
+                "description": "Install what is missing. Leave false to only "
+                               "report the current state, including whether "
+                               "installing would ask for a password.",
                 "default": False,
+            },
+            "allow_root": {
+                "type": "boolean",
+                "description": "Attempt the steps that need root (distro "
+                               "packages, the /dev/uinput udev rule) via a "
+                               "desktop password prompt. Set false to install "
+                               "only what needs no privileges and report the "
+                               "rest as manual steps.",
+                "default": True,
             },
         },
     },
     annotations={"title": "Check setup"},
 )
-def tool_setup(apply: bool = False):
+def tool_setup(apply: bool = False, allow_root: bool = True):
     try:
-        result = provision.apply() if apply else provision.status()
+        result = (provision.apply(allow_root=allow_root) if apply
+                  else provision.status(refresh=True))
     except provision.ProvisionError as exc:
         raise ToolError(str(exc)) from exc
+
+    steps = provision.plan(result)
+    result["plan"] = steps
 
     if result["ready"] and result["manual_steps"]:
         result["summary"] = (
@@ -520,13 +585,29 @@ def tool_setup(apply: bool = False):
         )
     elif result["ready"]:
         result["summary"] = "Everything is installed and working."
-    else:
-        broken = [c["component"] for c in result["components"] if not c["ok"]]
+    elif apply:
+        broken = ", ".join(steps["missing"])
         result["summary"] = (
-            f"Not fully set up: {', '.join(broken)}. "
+            f"Setup ran; still missing: {broken}. "
+            + ("Relay manual_steps verbatim - those are the parts only the user "
+               "can do." if result["manual_steps"] else
+               "Nothing further can be done from here.")
+        )
+        if steps["relogin_after"]:
+            result["summary"] += (
+                " Tell the user plainly that logging out and back in is what "
+                "finishes this; nothing here can substitute for it."
+            )
+    else:
+        broken = ", ".join(steps["missing"])
+        result["summary"] = (
+            f"Not fully set up: {broken}. "
             + ("Steps left for the user are listed in manual_steps; relay them "
-               "verbatim." if result["manual_steps"] else
-               "Call this tool again with apply=true to install what is missing.")
+               "verbatim." if not steps["can_install"] else
+               "Tell the user what is missing and that you are about to install "
+               "it" + (", and that their desktop will ask for a password"
+                       if steps["will_prompt_for_password"] else "")
+               + ", then call this tool again with apply=true.")
         )
     return result
 
@@ -550,6 +631,7 @@ def tool_setup(apply: bool = False):
     },
     annotations={"readOnlyHint": True, "title": "List windows"},
 )
+@_needs("window_management")
 def tool_list_windows(query: str | None = None, limit: int = 20):
     try:
         found = windows.list_windows()
@@ -604,6 +686,7 @@ def tool_list_windows(query: str | None = None, limit: int = 20):
     },
     annotations={"title": "Control window", "destructiveHint": True},
 )
+@_needs("window_management")
 def tool_control_window(window: str, action: str, x: int | None = None,
                         y: int | None = None, width: int | None = None,
                         height: int | None = None):
@@ -636,6 +719,7 @@ def tool_control_window(window: str, action: str, x: int | None = None,
     },
     annotations={"title": "Clipboard"},
 )
+@_needs("clipboard")
 def tool_clipboard(action: str, text: str | None = None):
     try:
         if action == "read":
@@ -770,6 +854,24 @@ def tool_wait(seconds: float = 1.0):
 # ---------------------------------------------------------------------- entry
 
 
+def _announce_incomplete(broken: str) -> None:
+    """Tell the user on their desktop, at startup, that something is missing.
+
+    The host's log is the only other place this appears, and nobody reads it.
+    One notification per server start is the difference between "computer use
+    is broken" and a sentence naming what to ask for; it stops appearing as
+    soon as setup is complete.
+    """
+    try:
+        notify.send(
+            "Claude: Linux Computer Use is not fully set up",
+            f"Unavailable: {broken}. Ask Claude to set up computer use.",
+            urgency="low",
+        )
+    except Exception:  # noqa: BLE001 - notifications are never load-bearing
+        pass
+
+
 def main() -> None:
     log(f"starting v{VERSION} on {platform_detect.desktop()}/{platform_detect.session_type()}")
 
@@ -783,10 +885,11 @@ def main() -> None:
     # Surface an incomplete install in the host's log rather than leaving the
     # user to discover it when a tool fails mid-task.
     try:
-        state = provision.status()
+        state = provision.status(refresh=True)
         if not state["ready"]:
             broken = ", ".join(c["component"] for c in state["components"] if not c["ok"])
             log(f"setup incomplete ({broken}) - call the 'setup' tool for details")
+            _announce_incomplete(broken)
     except Exception as exc:  # noqa: BLE001
         log(f"warning: could not check setup state: {exc}")
 
@@ -795,6 +898,8 @@ def main() -> None:
         log(f"input backend pinned to {INPUT_BACKEND}")
     if not ALLOW_INPUT:
         log("input control disabled by configuration")
+    if not ALLOW_INSTALL:
+        log("automatic dependency installation disabled by configuration")
 
     try:
         server.run()
