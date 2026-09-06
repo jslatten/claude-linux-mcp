@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Verify the foreign-toplevel backend against a fake compositor.
 
-GNOME and KDE expose no foreign-toplevel protocol, so on those desktops the
-wayland_toplevel backend cannot be exercised against the real session. This
+KDE exposes no foreign-toplevel protocol and GNOME only the list-only ext
+variant, so on those desktops the wayland_toplevel backend cannot be exercised
+in full against the real session. This
 stands up a socket that speaks the actual Wayland wire protocol - registry,
 bind, sync, toplevel events - and drives the backend through it.
 

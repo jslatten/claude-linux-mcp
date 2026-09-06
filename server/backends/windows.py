@@ -4,7 +4,9 @@ Wayland deliberately denies clients any view of other windows, so there is no
 portable path. Each compositor family gets its own backend:
 
 * X11            - wmctrl / xdotool
-* GNOME Wayland  - the bundled GNOME Shell extension (see gnome-extension/)
+* GNOME Wayland  - the bundled GNOME Shell extension (see gnome-extension/).
+                   Without it Mutter still answers ext_foreign_toplevel_list_v1,
+                   so windows can be listed but not controlled.
 * KDE            - KWin's own scripting engine, driven over D-Bus (kwin.py)
 * sway/Hyprland  - their native IPC clients
 * other Wayland  - the foreign-toplevel protocols, spoken directly
@@ -207,8 +209,9 @@ def _backend() -> str:
         return "x11"
     # Anything else on Wayland that implements a foreign-toplevel protocol:
     # river, Wayfire, labwc, niri, COSMIC, and sway/Hyprland when their own
-    # CLI is absent. Neither GNOME nor KDE offers these, so reaching this point
-    # on one of those desktops means the protocol genuinely is not there.
+    # CLI is absent. Modern Mutter lands here too - it answers the list-only
+    # ext protocol - so a GNOME session with no helper extension gets working
+    # window listing and is refused control by _require_control below.
     if st == WAYLAND and wlt.available():
         return "foreign-toplevel"
     # Last resort: KWin with no desktop hint at all - a bare KWin session, or a
@@ -226,17 +229,62 @@ def invalidate() -> None:
     wlt.invalidate()
 
 
+#: How to get the GNOME helper running. Shared because two different failures
+#: need it: no window support at all, and listing-without-control.
+GNOME_INSTALL_STEPS = [
+    "Install the bundled helper extension:",
+    "    ./scripts/install-gnome-extension.sh",
+    "If it is already installed, log out and back in - GNOME Shell only loads",
+    "new extensions at login and cannot restart in place on Wayland. Confirm",
+    "it is running with:",
+    "    gnome-extensions info claude-computer-use@anthropic.com",
+]
+
+
+def _gnome_helper_hint() -> str | None:
+    """Install guidance for a GNOME session that can list but not control.
+
+    Mutter implements ext_foreign_toplevel_list_v1, which enumerates windows
+    but carries no requests, so GNOME now resolves to the foreign-toplevel
+    backend rather than falling through to _unsupported_message(). That took
+    the install instructions off the path that needs them most: every GNOME
+    user is in exactly this state between running setup.sh and logging back
+    in, and the bare protocol error names a Wayland interface without ever
+    mentioning that an extension is what is missing.
+    """
+    if desktop() != GNOME or gnome_helper_available():
+        return None
+    return "\n".join([
+        "GNOME can list windows on its own, but controlling them needs the",
+        "helper extension.",
+        "",
+        *GNOME_INSTALL_STEPS,
+    ])
+
+
+def _require_control(backend: str) -> None:
+    """Refuse a control request the active backend cannot serve.
+
+    Only ext_foreign_toplevel_list_v1 is affected: it lists windows and stops
+    there. Checking up front keeps the refusal accurate, since the messages
+    further down assume the wlr protocol's activate/close/state requests.
+    """
+    if backend != "foreign-toplevel" or wlt.controllable():
+        return
+    raise WindowError(_gnome_helper_hint() or (
+        "This compositor only offers ext_foreign_toplevel_list_v1, which can "
+        "list windows but not control them."
+    ))
+
+
 def _unsupported_message() -> str:
     de, st = desktop(), session_type()
     lines = [f"Window management is not available on {de} / {st}."]
     if de == GNOME and st == WAYLAND:
         lines += [
             "",
-            "GNOME on Wayland exposes no window API to applications. Install the",
-            "bundled helper extension to enable it:",
-            "    ./scripts/install-gnome-extension.sh",
-            "then log out and back in, and enable 'Claude Computer Use Helper'",
-            "in the Extensions app.",
+            "GNOME on Wayland exposes no window API to applications.",
+            *GNOME_INSTALL_STEPS,
         ]
     elif de == KDE and st == WAYLAND:
         lines += [
@@ -299,6 +347,7 @@ def find_window(query: str) -> dict:
 def activate(query: str) -> str:
     win = find_window(query)
     backend = _backend()
+    _require_control(backend)
     wid = str(win["id"])
 
     if backend == "x11":
@@ -324,6 +373,7 @@ def activate(query: str) -> str:
 def close(query: str) -> str:
     win = find_window(query)
     backend = _backend()
+    _require_control(backend)
     wid = str(win["id"])
 
     if backend == "x11":
@@ -353,6 +403,7 @@ def set_state(query: str, state: str) -> str:
 
     win = find_window(query)
     backend = _backend()
+    _require_control(backend)
     wid = str(win["id"])
 
     if backend == "gnome":
@@ -395,6 +446,7 @@ def set_state(query: str, state: str) -> str:
 def move_resize(query: str, x: int, y: int, width: int, height: int) -> str:
     win = find_window(query)
     backend = _backend()
+    _require_control(backend)
     wid = str(win["id"])
 
     if backend == "gnome":

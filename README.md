@@ -12,7 +12,7 @@ Packaged as a `.mcpb` bundle, and equally usable as a plain stdio MCP server.
 |---|---|---|---|---|
 | Screenshots | XDG portal | XDG portal / Spectacle | grim | maim / scrot / import / ffmpeg |
 | Mouse & keyboard | uinput | uinput | uinput | uinput / xdotool |
-| Window management | helper extension | KWin scripting (built in) | swaymsg / hyprctl, else foreign-toplevel (built in) | wmctrl + xdotool |
+| Window management | listing built in, control needs the helper extension | KWin scripting (built in) | swaymsg / hyprctl, else foreign-toplevel (built in) | wmctrl + xdotool |
 | Clipboard | wl-clipboard | wl-clipboard | wl-clipboard | xclip / xsel |
 | Apps, notifications | XDG desktop entries, libnotify | same | same | same |
 
@@ -156,9 +156,13 @@ python3 -c "import os; os.close(os.open('/dev/uinput', os.O_WRONLY)); print('ok'
 
 ### 2. Enable window management (GNOME Wayland only)
 
-GNOME on Wayland exposes no window API to applications, and the Shell's `Eval`
-endpoint is disabled. The bundled helper extension provides a narrow D-Bus
-interface for exactly the operations this server needs:
+Mutter implements `ext_foreign_toplevel_list_v1`, so listing windows works out
+of the box. That protocol carries no requests, though, and every other route is
+closed: the Shell's `Eval` endpoint has been disabled since GNOME 41, and
+`org.gnome.Shell.Introspect.GetWindows` is restricted to an allowlist of XDG
+portals. Focusing, closing, changing state, and moving windows therefore need
+the bundled helper extension, which provides a narrow D-Bus interface for
+exactly those operations:
 
 ```bash
 scripts/install-gnome-extension.sh
@@ -232,13 +236,22 @@ that clicks land on the right pixels and typed text arrives intact:
 
 Pass `--no-interactive` to skip the window and test only capture and detection.
 
-The foreign-toplevel backend cannot be exercised on GNOME or KDE, since neither
-offers the protocol. It has its own harness that stands up a socket speaking the
-real Wayland wire protocol and drives the backend through it, so it runs
+The foreign-toplevel backend cannot be exercised on KDE, which offers no such
+protocol, nor in its controllable form on GNOME, where Mutter answers only the
+list-only `ext` variant. It has its own harness that stands up a socket speaking
+the real Wayland wire protocol and drives the backend through it, so it runs
 anywhere:
 
 ```bash
 python3 scripts/test-wayland-toplevel.py
+```
+
+The messages a GNOME session gets when it can list windows but not control them
+are likewise unreachable from KDE or X11. They have their own harness, which
+stubs the desktop out and drives the four control tools directly:
+
+```bash
+python3 scripts/test-gnome-messaging.py
 ```
 
 ## Tools
@@ -341,8 +354,13 @@ and the previous clipboard contents are restored. In terminals, paste is
 `Ctrl+Shift+V`, so typing may need `delay_ms` raised instead.
 
 **Window tools report "not available"** — run `scripts/setup.sh`, or ask
-Claude to check its setup. On GNOME Wayland this almost always means the
-helper extension is installed but the session has not been restarted since.
+Claude to check its setup.
+
+**On GNOME, listing windows works but focusing or closing them does not** —
+the helper extension is not running. Almost always it is installed and the
+session has simply not been restarted since; log out and back in. Listing
+comes from Mutter directly, which is why it keeps working without the
+extension and control does not.
 
 ## Security
 
