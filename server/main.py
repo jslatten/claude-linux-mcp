@@ -211,30 +211,6 @@ def tool_screenshot(monitor: str | None = None, region: dict | None = None):
     return _image_content(path, origin)
 
 
-@server.tool(
-    "click",
-    "Move the pointer to a position and click. Coordinates are desktop pixels "
-    "with (0,0) at the top-left of the whole desktop.",
-    {
-        "type": "object",
-        "properties": {
-            "x": {"type": "integer", "description": "X coordinate in desktop pixels"},
-            "y": {"type": "integer", "description": "Y coordinate in desktop pixels"},
-            "button": {
-                "type": "string",
-                "enum": ["left", "right", "middle", "back", "forward"],
-                "default": "left",
-            },
-            "count": {
-                "type": "integer",
-                "description": "1 for a single click, 2 to double-click, 3 to triple-click.",
-                "default": 1, "minimum": 1, "maximum": 3,
-            },
-        },
-        "required": ["x", "y"],
-    },
-    annotations={"title": "Click"},
-)
 def _click_context(x: int, y: int) -> str:
     """Describe what a click at (x, y) actually landed on.
 
@@ -285,6 +261,30 @@ def _click_context(x: int, y: int) -> str:
     return desc
 
 
+@server.tool(
+    "click",
+    "Move the pointer to a position and click. Coordinates are desktop pixels "
+    "with (0,0) at the top-left of the whole desktop.",
+    {
+        "type": "object",
+        "properties": {
+            "x": {"type": "integer", "description": "X coordinate in desktop pixels"},
+            "y": {"type": "integer", "description": "Y coordinate in desktop pixels"},
+            "button": {
+                "type": "string",
+                "enum": ["left", "right", "middle", "back", "forward"],
+                "default": "left",
+            },
+            "count": {
+                "type": "integer",
+                "description": "1 for a single click, 2 to double-click, 3 to triple-click.",
+                "default": 1, "minimum": 1, "maximum": 3,
+            },
+        },
+        "required": ["x", "y"],
+    },
+    annotations={"title": "Click"},
+)
 def tool_click(x: int, y: int, button: str = "left", count: int = 1):
     _require_input()
     input_backend.click(int(x), int(y), button=button, count=int(count))
