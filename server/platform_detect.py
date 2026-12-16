@@ -159,6 +159,22 @@ def gnome_helper_available() -> bool:
 
 
 @functools.lru_cache(maxsize=1)
+def gnome_helper_screenshot() -> bool:
+    """True if the installed GNOME helper is new enough to take screenshots.
+
+    Version 3 of the extension added the method; an older copy keeps working
+    for windows, and capture simply stays on the portal until it is updated.
+    """
+    if not gnome_helper_available():
+        return False
+    proc = run([
+        "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
+        "--object-path", "/com/anthropic/ClaudeComputerUse",
+    ], timeout=6)
+    return proc.returncode == 0 and b"Screenshot" in proc.stdout
+
+
+@functools.lru_cache(maxsize=1)
 def focus_policy() -> str | None:
     """How the window manager hands out keyboard focus, if we can tell.
 
@@ -191,6 +207,7 @@ def invalidate() -> None:
     """Drop cached detection, e.g. after the session environment is refreshed."""
     for fn in (session_type, desktop, available_tools, uinput_writable,
                ydotool_socket, gnome_shell_version, gnome_helper_available,
+               gnome_helper_screenshot,
                focus_policy):
         fn.cache_clear()
 
@@ -202,6 +219,7 @@ def summary() -> dict:
         "focus_policy": focus_policy(),
         "gnome_shell_version": gnome_shell_version(),
         "gnome_helper_extension": gnome_helper_available(),
+        "gnome_helper_screenshot": gnome_helper_screenshot(),
         "uinput_writable": uinput_writable(),
         "ydotool_socket": ydotool_socket(),
         "tools": sorted(available_tools()),

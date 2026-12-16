@@ -3,11 +3,14 @@
  * GNOME on Wayland exposes no window-management API to applications, and the
  * Shell's own Eval endpoint is disabled for security. This extension exports a
  * narrow, explicit D-Bus interface on the Shell's connection so the Linux
- * Computer Use MCP server can enumerate and manipulate windows.
+ * Computer Use MCP server can enumerate and manipulate windows, and capture
+ * the screen without the portal's round trips.
  */
 
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -46,6 +49,14 @@ const DBUS_INTERFACE = `
     </method>
     <method name="GetMonitors">
       <arg type="s" direction="out" name="monitors_json"/>
+    </method>
+    <method name="Screenshot">
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="i" direction="in" name="width"/>
+      <arg type="i" direction="in" name="height"/>
+      <arg type="b" direction="in" name="include_cursor"/>
+      <arg type="s" direction="out" name="path"/>
     </method>
   </interface>
 </node>`;
@@ -193,6 +204,59 @@ export default class ClaudeComputerUseExtension extends Extension {
     GetPointer() {
         const [x, y] = global.get_pointer();
         return [x, y];
+    }
+
+    // Capture inside the Shell. The public org.gnome.Shell.Screenshot API is
+    // limited to allowlisted callers, and the portal route costs a D-Bus
+    // request/response round trip plus a file written to ~/Pictures. Here the
+    // compositor reads its own framebuffer and writes the PNG straight to a
+    // private directory under XDG_RUNTIME_DIR (a tmpfs), and a width or
+    // height of 0 means the whole desktop. The caller moves the file away.
+    ScreenshotAsync(params, invocation) {
+        const [x, y, width, height, includeCursor] = params;
+        let stream = null;
+        let path = null;
+        try {
+            const dir = GLib.build_filenamev(
+                [GLib.get_user_runtime_dir(), 'claude-computer-use']);
+            GLib.mkdir_with_parents(dir, 0o700);
+            path = GLib.build_filenamev(
+                [dir, `capture-${GLib.uuid_string_random()}.png`]);
+            stream = Gio.File.new_for_path(path).replace(
+                null, false, Gio.FileCreateFlags.PRIVATE, null);
+        } catch (e) {
+            invocation.return_dbus_error(
+                'com.anthropic.ClaudeComputerUse.Error', String(e));
+            return;
+        }
+
+        const shooter = new Shell.Screenshot();
+        // Explicit callbacks rather than promises: the Shell promisifies these
+        // methods itself, and a passed callback goes straight to the original.
+        const done = (obj, res, finish) => {
+            try {
+                obj[finish](res);
+                stream.close(null);
+                invocation.return_value(new GLib.Variant('(s)', [path]));
+            } catch (e) {
+                try {
+                    stream.close(null);
+                    Gio.File.new_for_path(path).delete(null);
+                } catch (_e) {
+                    // Nothing more to clean up.
+                }
+                invocation.return_dbus_error(
+                    'com.anthropic.ClaudeComputerUse.Error', String(e));
+            }
+        };
+
+        if (width > 0 && height > 0) {
+            shooter.screenshot_area(x, y, width, height, stream,
+                (obj, res) => done(obj, res, 'screenshot_area_finish'));
+        } else {
+            shooter.screenshot(includeCursor, stream,
+                (obj, res) => done(obj, res, 'screenshot_finish'));
+        }
     }
 
     GetMonitors() {

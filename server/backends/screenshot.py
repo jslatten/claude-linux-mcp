@@ -17,7 +17,7 @@ import uuid
 
 from platform_detect import (
     GNOME, KDE, WAYLAND, WLROOTS, X11,
-    desktop, has, run, session_type,
+    desktop, gnome_helper_screenshot, has, run, session_type,
 )
 
 try:  # Pillow is optional; ImageMagick/ffmpeg cover the same ground.
@@ -219,6 +219,76 @@ def _portal_capture(dest: str, timeout: float) -> str:
     return _portal_capture_gi(dest, timeout)
 
 
+# ------------------------------------------------------- GNOME helper (fast)
+
+_HELPER = ("org.gnome.Shell", "/com/anthropic/ClaudeComputerUse",
+           "com.anthropic.ClaudeComputerUse")
+_bus_cache: list = []
+
+
+def _session_bus():
+    """One session-bus connection for the life of the server.
+
+    Opening a connection (or spawning gdbus) per capture costs tens of
+    milliseconds that a poll loop such as wait_for pays on every frame.
+    """
+    if not _bus_cache:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio
+        _bus_cache.append(Gio.bus_get_sync(Gio.BusType.SESSION, None))
+    return _bus_cache[0]
+
+
+def _helper_call_screenshot(box, timeout: float) -> str:
+    x, y, w, h = box if box else (0, 0, 0, 0)
+    try:
+        import gi  # noqa: F401
+        from gi.repository import GLib
+    except ImportError:
+        proc = run([
+            "gdbus", "call", "--session", "--dest", _HELPER[0],
+            "--object-path", _HELPER[1],
+            "--method", f"{_HELPER[2]}.Screenshot",
+            str(x), str(y), str(w), str(h), "false",
+        ], timeout=timeout)
+        if proc.returncode != 0:
+            raise CaptureError(proc.stderr.decode("utf-8", "replace").strip()
+                               or "GNOME helper screenshot failed")
+        out = proc.stdout.decode("utf-8", "replace")
+        start, end = out.find("'"), out.rfind("'")
+        if not 0 <= start < end:
+            raise CaptureError(f"Unexpected reply from GNOME helper: {out!r}")
+        return out[start + 1:end]
+
+    reply = _session_bus().call_sync(
+        _HELPER[0], _HELPER[1], _HELPER[2], "Screenshot",
+        GLib.Variant("(iiiib)", (int(x), int(y), int(w), int(h), False)),
+        GLib.VariantType.new("(s)"), 0, int(timeout * 1000), None,
+    )
+    return reply.unpack()[0]
+
+
+def _gnome_helper_capture(dest: str, timeout: float, box=None) -> str:
+    """Capture inside GNOME Shell through the bundled helper extension.
+
+    No portal request, no file in ~/Pictures, and with a box the Shell encodes
+    only that area instead of the whole desktop.
+    """
+    src = _helper_call_screenshot(box, timeout)
+    if not os.path.exists(src):
+        raise CaptureError(f"GNOME helper reported {src} but the file does not exist.")
+    try:
+        shutil.move(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+        try:
+            os.unlink(src)
+        except OSError:
+            pass
+    return dest
+
+
 # ------------------------------------------------------------ other backends
 
 
@@ -290,6 +360,8 @@ def backend_order() -> list[tuple[str, callable]]:
     if st == WAYLAND:
         if de == WLROOTS and has("grim"):
             order.append(("grim", _grim_capture))
+        if de == GNOME and gnome_helper_screenshot():
+            order.append(("gnome-helper", _gnome_helper_capture))
         order.append(("portal", _portal_capture))
         if de == GNOME and has("gdbus"):
             order.append(("gnome-shell", _gnome_shell_capture))
@@ -326,6 +398,27 @@ def capture_full(timeout: float = 30.0) -> tuple[str, str]:
     raise CaptureError(
         "All screen capture backends failed:\n  " + "\n  ".join(errors)
     )
+
+
+def capture(box: tuple[int, int, int, int] | None = None,
+            timeout: float = 30.0) -> tuple[str, str, bool]:
+    """Capture the desktop, or just box when the backend can do that natively.
+
+    Returns (path, backend_name, cropped). cropped is False when the image is
+    the whole desktop and the caller still has to cut box out of it.
+    """
+    if box is not None:
+        order = backend_order()
+        if order and order[0][0] == "gnome-helper":
+            dest = _tmp_png()
+            try:
+                _gnome_helper_capture(dest, timeout, box)
+                if os.path.exists(dest) and os.path.getsize(dest) > 0:
+                    return dest, "gnome-helper", True
+            except Exception:  # noqa: BLE001 - fall back to full capture
+                cleanup(dest)
+    path, name = capture_full(timeout)
+    return path, name, False
 
 
 def crop(path: str, box: tuple[int, int, int, int]) -> str:

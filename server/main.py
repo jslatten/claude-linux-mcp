@@ -248,10 +248,6 @@ def _image_content(path: str, origin: tuple[int, int] = (0, 0)) -> list[dict]:
 )
 @_needs("screenshot")
 def tool_screenshot(monitor: str | None = None, region: dict | None = None):
-    t0 = time.monotonic()
-    path, backend = screenshot.capture_full()
-    t_capture = time.monotonic() - t0
-
     box = None
     if region:
         box = (int(region["x"]), int(region["y"]),
@@ -263,19 +259,24 @@ def tool_screenshot(monitor: str | None = None, region: dict | None = None):
         )
         if match is None:
             names = ", ".join(m.name for m in geometry.get_desktop().monitors) or "none detected"
-            screenshot.cleanup(path)
             raise ToolError(f"Unknown monitor {monitor!r}. Available: {names}")
         box = (match.x, match.y, match.width, match.height)
 
+    t0 = time.monotonic()
+    path, backend, cropped = screenshot.capture(box)
+    t_capture = time.monotonic() - t0
+
     origin = (0, 0)
-    if box:
+    if box and cropped:
+        origin = (box[0], box[1])
+    elif box:
         try:
-            cropped = screenshot.crop(path, box)
+            crop_path = screenshot.crop(path, box)
         except Exception as exc:  # noqa: BLE001
             screenshot.cleanup(path)
             raise ToolError(str(exc)) from exc
         screenshot.cleanup(path)
-        path = cropped
+        path = crop_path
         origin = (box[0], box[1])
 
     t1 = time.monotonic()

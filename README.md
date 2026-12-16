@@ -316,6 +316,11 @@ screenshot). Since 1.3.0:
   small changes such as a blinking caret are ignored.
 - Every screenshot reports how long capture and encoding took, and logs it,
   so you can see what the desktop side costs.
+- On GNOME, version 3 of the helper extension captures inside the Shell
+  (no portal request, no file in `~/Pictures`) and encodes only the monitor
+  or region asked for. An older helper keeps working; capture falls back to
+  the portal until you re-run `scripts/install-gnome-extension.sh` and log out
+  and back in. `get_desktop_info` reports `gnome_helper_screenshot`.
 
 ### Coordinates
 
