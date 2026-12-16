@@ -2,7 +2,7 @@
   "manifest_version": "0.2",
   "name": "linux-computer-use",
   "display_name": "Linux Computer Use",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Control a Linux desktop: screenshots, mouse, keyboard, windows, clipboard, and applications.",
   "long_description": "Gives Claude the ability to see and control a Linux desktop, closing the gap left by the Windows, macOS, and Android computer-use integrations.\n\nWorks on both Wayland and X11, across GNOME, KDE Plasma, and wlroots compositors (sway, Hyprland). Screen capture uses the XDG desktop portal on modern Wayland sessions, falling back to grim, GNOME Shell, Spectacle, or X11 tools as appropriate. Input is injected through a virtual absolute-positioning device created directly on /dev/uinput, which is compositor-independent and immune to pointer acceleration, so clicks land exactly where they are aimed. ydotool and xdotool are supported as fallbacks.\n\nWindow management on GNOME Wayland requires the bundled GNOME Shell helper extension, since GNOME exposes no window API to applications; KDE needs nothing installed: the server runs scripts inside KWin over D-Bus. sway and Hyprland use their native IPC.",
   "author": {
@@ -49,27 +49,27 @@
     },
     {
       "name": "click",
-      "description": "Click at desktop coordinates with any mouse button, once or multiple times. Reports which window the click landed on."
+      "description": "Click at desktop coordinates with any mouse button, once or multiple times. Reports which window the click landed on. Returns a screenshot of the affected monitor."
     },
     {
       "name": "move_mouse",
-      "description": "Move the pointer without clicking, to trigger hover states."
+      "description": "Move the pointer without clicking, to trigger hover states. Returns a screenshot of the affected monitor."
     },
     {
       "name": "drag",
-      "description": "Press, drag, and release the mouse between two points."
+      "description": "Press, drag, and release the mouse between two points. Returns a screenshot of the affected monitor."
     },
     {
       "name": "scroll",
-      "description": "Scroll the wheel in any direction, optionally over a target."
+      "description": "Scroll the wheel in any direction, optionally over a target. Returns a screenshot of the affected monitor."
     },
     {
       "name": "type_text",
-      "description": "Type literal text at the keyboard focus."
+      "description": "Type literal text at the keyboard focus. Returns a screenshot of the affected monitor."
     },
     {
       "name": "press_keys",
-      "description": "Press key combinations such as ctrl+s or alt+Tab."
+      "description": "Press key combinations such as ctrl+s or alt+Tab. Returns a screenshot of the affected monitor."
     },
     {
       "name": "get_desktop_info",
@@ -106,6 +106,14 @@
     {
       "name": "wait",
       "description": "Pause between actions while the desktop settles."
+    },
+    {
+      "name": "wait_for",
+      "description": "Wait on the machine until the screen settles or changes, or a window appears, disappears, or gains focus."
+    },
+    {
+      "name": "batch",
+      "description": "Run several actions in one call and return a single screenshot at the end."
     }
   ],
   "tools_generated": false,

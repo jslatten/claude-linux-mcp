@@ -28,7 +28,7 @@ from backends import apps, clipboard, input as input_backend, notify, screenshot
 from backends import keymap  # noqa: E402
 from mcp_server import MCPServer, ToolError, log  # noqa: E402
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # ------------------------------------------------------------------- settings
 
@@ -73,13 +73,20 @@ MAX_IMAGE_DIM = _env_int("LCU_MAX_IMAGE_DIM", 1400)
 MAX_IMAGE_PIXELS = _env_int("LCU_MAX_IMAGE_PIXELS", 800_000)
 INPUT_BACKEND = os.environ.get("LCU_INPUT_BACKEND", "auto").strip().lower() or "auto"
 ACTION_PAUSE = float(os.environ.get("LCU_ACTION_PAUSE", "0.15") or 0.15)
+#: Delay before the screenshot an action returns, so the UI can repaint.
+SETTLE_MS = _env_int("LCU_SETTLE_MS", 250)
 
 INSTRUCTIONS = """\
 Controls the user's Linux desktop: screenshots, mouse, keyboard, windows, \
 clipboard, and applications.
 
-Always take a screenshot before acting so you can see the current state, and \
-again afterwards to confirm the result. Coordinates are in desktop pixels with \
+Every input tool returns a screenshot of the affected monitor after it acts, \
+so do not call screenshot separately to confirm a result; take one only when \
+you have no recent view of the screen. To do several things in a row, send \
+them as one 'batch' call, and use 'wait_for' (or a wait_for step inside a \
+batch) instead of sleeping and re-checking while something loads. Set \
+screenshot_after to 'none' on steps whose result you do not need to see. \
+Coordinates are in desktop pixels with \
 (0,0) at the top-left of the full multi-monitor desktop; screenshots are \
 downscaled for transmission but the coordinates you pass are always in the \
 full-resolution desktop space reported by get_desktop_info.
@@ -92,6 +99,24 @@ them with it.
 """
 
 server = MCPServer("linux-computer-use", VERSION, INSTRUCTIONS)
+
+#: Added to every action tool's schema. Returning the screenshot from the
+#: action itself saves the model a full round trip per step, which is where
+#: most of the time in a computer-use loop goes.
+SHOT_PROPS = {
+    "screenshot_after": {
+        "type": "string", "enum": ["monitor", "desktop", "none"],
+        "default": "monitor",
+        "description": "Return a screenshot after acting, so no separate "
+                       "screenshot call is needed. 'monitor' captures the "
+                       "monitor the action happened on; 'none' skips it.",
+    },
+    "settle_ms": {
+        "type": "integer", "minimum": 0, "maximum": 5000,
+        "description": "Wait this long before that screenshot so the UI can "
+                       "repaint. Defaults to the configured settle time (250).",
+    },
+}
 
 #: provision consults this before it runs anything that changes the system.
 provision.ALLOW_INSTALL = ALLOW_INSTALL
@@ -223,7 +248,9 @@ def _image_content(path: str, origin: tuple[int, int] = (0, 0)) -> list[dict]:
 )
 @_needs("screenshot")
 def tool_screenshot(monitor: str | None = None, region: dict | None = None):
+    t0 = time.monotonic()
     path, backend = screenshot.capture_full()
+    t_capture = time.monotonic() - t0
 
     box = None
     if region:
@@ -251,8 +278,14 @@ def tool_screenshot(monitor: str | None = None, region: dict | None = None):
         path = cropped
         origin = (box[0], box[1])
 
-    log(f"screenshot via {backend}")
-    return _image_content(path, origin)
+    t1 = time.monotonic()
+    content = _image_content(path, origin)
+    t_process = time.monotonic() - t1
+    timing = (f"capture {t_capture * 1000:.0f} ms via {backend}, "
+              f"crop/scale/encode {t_process * 1000:.0f} ms")
+    log(f"screenshot: {timing}")
+    content[-1]["text"] += f" [timing: {timing}]"
+    return content
 
 
 def _click_context(x: int, y: int) -> str:
@@ -324,18 +357,22 @@ def _click_context(x: int, y: int) -> str:
                 "description": "1 for a single click, 2 to double-click, 3 to triple-click.",
                 "default": 1, "minimum": 1, "maximum": 3,
             },
+            **SHOT_PROPS,
         },
         "required": ["x", "y"],
     },
     annotations={"title": "Click"},
 )
 @_needs("input")
-def tool_click(x: int, y: int, button: str = "left", count: int = 1):
+def tool_click(x: int, y: int, button: str = "left", count: int = 1,
+               screenshot_after: str = "monitor", settle_ms: int | None = None):
     _require_input()
     input_backend.click(int(x), int(y), button=button, count=int(count))
     time.sleep(ACTION_PAUSE)
     label = {1: "Clicked", 2: "Double-clicked", 3: "Triple-clicked"}.get(count, "Clicked")
-    return f"{label} {button} button at ({x}, {y}){_click_context(int(x), int(y))}"
+    return _with_shot(
+        f"{label} {button} button at ({x}, {y}){_click_context(int(x), int(y))}",
+        screenshot_after, (int(x), int(y)), settle_ms)
 
 
 @server.tool(
@@ -345,17 +382,20 @@ def tool_click(x: int, y: int, button: str = "left", count: int = 1):
         "type": "object",
         "properties": {
             "x": {"type": "integer"}, "y": {"type": "integer"},
+            **SHOT_PROPS,
         },
         "required": ["x", "y"],
     },
     annotations={"title": "Move pointer"},
 )
 @_needs("input")
-def tool_move_mouse(x: int, y: int):
+def tool_move_mouse(x: int, y: int, screenshot_after: str = "monitor",
+                    settle_ms: int | None = None):
     _require_input()
     input_backend.move(int(x), int(y))
     time.sleep(ACTION_PAUSE)
-    return f"Moved pointer to ({x}, {y})"
+    return _with_shot(f"Moved pointer to ({x}, {y})", screenshot_after,
+                      (int(x), int(y)), settle_ms)
 
 
 @server.tool(
@@ -371,17 +411,20 @@ def tool_move_mouse(x: int, y: int):
                 "type": "string",
                 "enum": ["left", "right", "middle"], "default": "left",
             },
+            **SHOT_PROPS,
         },
         "required": ["from_x", "from_y", "to_x", "to_y"],
     },
     annotations={"title": "Drag"},
 )
 @_needs("input")
-def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left"):
+def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left",
+              screenshot_after: str = "monitor", settle_ms: int | None = None):
     _require_input()
     input_backend.drag(int(from_x), int(from_y), int(to_x), int(to_y), button=button)
     time.sleep(ACTION_PAUSE)
-    return f"Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y})"
+    return _with_shot(f"Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y})",
+                      screenshot_after, (int(to_x), int(to_y)), settle_ms)
 
 
 @server.tool(
@@ -401,13 +444,15 @@ def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "lef
             },
             "x": {"type": "integer", "description": "Optional pointer X before scrolling"},
             "y": {"type": "integer", "description": "Optional pointer Y before scrolling"},
+            **SHOT_PROPS,
         },
     },
     annotations={"title": "Scroll"},
 )
 @_needs("input")
 def tool_scroll(direction: str = "down", amount: int = 3,
-                x: int | None = None, y: int | None = None):
+                x: int | None = None, y: int | None = None,
+                screenshot_after: str = "monitor", settle_ms: int | None = None):
     _require_input()
     input_backend.scroll(
         int(x) if x is not None else None,
@@ -415,7 +460,9 @@ def tool_scroll(direction: str = "down", amount: int = 3,
         direction=direction, amount=int(amount),
     )
     time.sleep(ACTION_PAUSE)
-    return f"Scrolled {direction} by {amount}"
+    point = (int(x), int(y)) if x is not None and y is not None else None
+    return _with_shot(f"Scrolled {direction} by {amount}", screenshot_after,
+                      point, settle_ms)
 
 
 @server.tool(
@@ -432,17 +479,20 @@ def tool_scroll(direction: str = "down", amount: int = 3,
                                "drop fast input.",
                 "default": 12, "minimum": 0, "maximum": 500,
             },
+            **SHOT_PROPS,
         },
         "required": ["text"],
     },
     annotations={"title": "Type text"},
 )
 @_needs("input")
-def tool_type_text(text: str, delay_ms: int = 12):
+def tool_type_text(text: str, delay_ms: int = 12, screenshot_after: str = "monitor",
+                   settle_ms: int | None = None):
     _require_input()
     note = input_backend.type_text(text, delay=int(delay_ms) / 1000.0)
     time.sleep(ACTION_PAUSE)
-    return f"Typed {len(text)} characters ({note})"
+    return _with_shot(f"Typed {len(text)} characters ({note})",
+                      screenshot_after, None, settle_ms)
 
 
 @server.tool(
@@ -466,13 +516,15 @@ def tool_type_text(text: str, delay_ms: int = 12):
                                "tapping it (single combination only).",
                 "minimum": 0, "maximum": 10,
             },
+            **SHOT_PROPS,
         },
         "required": ["keys"],
     },
     annotations={"title": "Press keys"},
 )
 @_needs("input")
-def tool_press_keys(keys: str, hold_seconds: float | None = None):
+def tool_press_keys(keys: str, hold_seconds: float | None = None,
+                    screenshot_after: str = "monitor", settle_ms: int | None = None):
     _require_input()
     try:
         if hold_seconds:
@@ -482,7 +534,7 @@ def tool_press_keys(keys: str, hold_seconds: float | None = None):
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
     time.sleep(ACTION_PAUSE)
-    return f"Pressed {keys}"
+    return _with_shot(f"Pressed {keys}", screenshot_after, None, settle_ms)
 
 
 @server.tool(
@@ -849,6 +901,372 @@ def tool_wait(seconds: float = 1.0):
     duration = max(0.1, min(60.0, float(seconds)))
     time.sleep(duration)
     return f"Waited {duration:g} seconds"
+
+
+# ------------------------------------------------------------- speed helpers
+#
+# The slow part of a computer-use loop is the model round trip, not the
+# desktop. Everything below exists to need fewer of them: actions return
+# their own screenshot, several actions travel in one call, and waiting for
+# the UI happens here, on the machine, instead of in screenshot-and-check
+# turns.
+
+#: Where the last action happened, so a keystroke or a wait without a
+#: position of its own is still captured on the monitor in use.
+_last_point: list = [None]
+
+#: How long the screen must stay unchanged to count as settled.
+STABLE_MS = _env_int("LCU_STABLE_MS", 400)
+
+
+def _monitor_at(x: int, y: int):
+    for mon in geometry.get_desktop().monitors:
+        if mon.x <= x < mon.x + mon.width and mon.y <= y < mon.y + mon.height:
+            return mon
+    return None
+
+
+def _focused_point() -> tuple[int, int] | None:
+    try:
+        for win in windows.list_windows():
+            if win.get("focused"):
+                return (int(win.get("x", 0)) + int(win.get("width", 0)) // 2,
+                        int(win.get("y", 0)) + int(win.get("height", 0)) // 2)
+    except Exception:  # noqa: BLE001 - only used to pick a monitor
+        pass
+    return None
+
+
+def _capture_scope(scope: str, point: tuple[int, int] | None = None) -> list[dict]:
+    if scope == "desktop":
+        return tool_screenshot()
+    where = point or _last_point[0] or _focused_point()
+    mon = _monitor_at(*where) if where else None
+    if mon is None or len(geometry.get_desktop().monitors) < 2:
+        return tool_screenshot()
+    return tool_screenshot(monitor=mon.name)
+
+
+def _with_shot(text: str, scope: str = "monitor",
+               point: tuple[int, int] | None = None,
+               settle_ms: int | None = None):
+    """Append a screenshot to an action's result unless told not to.
+
+    A failed capture must not turn a successful action into a failed tool
+    call - the model would retry an action that already happened.
+    """
+    if point is not None:
+        _last_point[0] = point
+    if scope == "none":
+        return text
+    delay = SETTLE_MS if settle_ms is None else max(0, int(settle_ms))
+    if delay:
+        time.sleep(delay / 1000.0)
+    try:
+        shot = _capture_scope(scope, point)
+    except Exception as exc:  # noqa: BLE001 - see docstring
+        return f"{text}\n(The action succeeded, but the screenshot after it failed: {exc})"
+    return [{"type": "text", "text": text}] + shot
+
+
+# ----------------------------------------------------------- change detection
+
+
+def _frame_signature():
+    """A cheap fingerprint of the screen for change detection.
+
+    With Pillow it is a small grayscale thumbnail, compared with a tolerance
+    so a blinking caret or a ticking clock does not count as a change. Without
+    Pillow it falls back to a hash of the capture, which is exact but treats
+    any change at all as a change.
+    """
+    path, _ = screenshot.capture_full()
+    try:
+        if getattr(screenshot, "_HAS_PIL", False):
+            from PIL import Image  # type: ignore
+            with Image.open(path) as img:
+                return list(img.convert("L").resize((192, 64)).getdata())
+        import hashlib
+        with open(path, "rb") as fh:
+            return hashlib.sha1(fh.read()).hexdigest()
+    finally:
+        screenshot.cleanup(path)
+
+
+def _frames_differ(a, b, tolerance: float = 0.6) -> bool:
+    if isinstance(a, str) or isinstance(b, str) or len(a) != len(b):
+        return a != b
+    return sum(abs(p - q) for p, q in zip(a, b)) / max(1, len(a)) > tolerance
+
+
+WAIT_CONDITIONS = ["screen_stable", "screen_changed", "window_exists",
+                   "window_gone", "window_focused"]
+
+
+def _window_matches(win: dict, needle: str) -> bool:
+    needle = needle.lower()
+    return (needle in str(win.get("title", "")).lower()
+            or needle in str(win.get("app", "")).lower())
+
+
+def _wait_for(condition: str, value: str | None = None, timeout: float = 10.0,
+              baseline=None) -> tuple[bool, float]:
+    """Poll until a condition holds. Returns (met, seconds_waited).
+
+    baseline is a frame signature taken before the action being waited on;
+    without it, screen_changed compares against the screen as it is now.
+    """
+    if condition not in WAIT_CONDITIONS:
+        raise ToolError(f"Unknown condition {condition!r}. "
+                        f"Use one of: {', '.join(WAIT_CONDITIONS)}")
+    timeout = max(0.1, min(60.0, float(timeout)))
+    start = time.monotonic()
+    deadline = start + timeout
+
+    if condition.startswith("window_"):
+        if not value:
+            raise ToolError(f"{condition} needs 'value': a title or app substring.")
+        while True:
+            try:
+                wins = windows.list_windows()
+            except windows.WindowError as exc:
+                raise ToolError(str(exc)) from exc
+            hits = [w for w in wins if _window_matches(w, value)]
+            if condition == "window_exists" and hits:
+                return True, time.monotonic() - start
+            if condition == "window_gone" and not hits:
+                return True, time.monotonic() - start
+            if condition == "window_focused" and any(w.get("focused") for w in hits):
+                return True, time.monotonic() - start
+            if time.monotonic() >= deadline:
+                return False, time.monotonic() - start
+            time.sleep(0.15)
+
+    prev = baseline if baseline is not None else _frame_signature()
+    if condition == "screen_changed" and baseline is not None:
+        # The change may already have happened between the action and now.
+        cur = _frame_signature()
+        if _frames_differ(prev, cur):
+            return True, time.monotonic() - start
+        prev = cur
+    stable_since = time.monotonic()
+    while time.monotonic() < deadline:
+        cur = _frame_signature()
+        changed = _frames_differ(prev, cur)
+        now = time.monotonic()
+        if condition == "screen_changed":
+            if changed:
+                return True, now - start
+            continue
+        if changed:
+            stable_since = now
+            prev = cur
+        elif (now - stable_since) * 1000 >= STABLE_MS:
+            return True, now - start
+    return False, time.monotonic() - start
+
+
+def _describe_wait(condition: str, value: str | None, met: bool, took: float,
+                   timeout: float) -> str:
+    what = condition + (f" {value!r}" if value else "")
+    if met:
+        return f"{what}: met after {took:.1f} s"
+    return f"{what}: NOT met - timed out after {timeout:g} s"
+
+
+@server.tool(
+    "wait_for",
+    "Wait on this machine until something happens, instead of sleeping and "
+    "taking screenshots to check. Conditions: screen_stable (nothing has "
+    "changed for a moment - a page or dialog finished loading), "
+    "screen_changed (anything changed), window_exists / window_gone / "
+    "window_focused (a window whose title or app contains 'value').",
+    {
+        "type": "object",
+        "properties": {
+            "condition": {"type": "string", "enum": WAIT_CONDITIONS},
+            "value": {
+                "type": "string",
+                "description": "Title or app substring, for the window_ conditions.",
+            },
+            "timeout_seconds": {
+                "type": "number", "minimum": 0.1, "maximum": 60, "default": 10,
+            },
+            **SHOT_PROPS,
+        },
+        "required": ["condition"],
+    },
+    annotations={"readOnlyHint": True, "title": "Wait for"},
+)
+def tool_wait_for(condition: str, value: str | None = None,
+                  timeout_seconds: float = 10.0, screenshot_after: str = "monitor",
+                  settle_ms: int | None = None):
+    met, took = _wait_for(condition, value, timeout_seconds)
+    text = _describe_wait(condition, value, met, took, timeout_seconds)
+    #: The wait itself established that the screen is settled; another
+    #: settle delay before the screenshot would only add latency.
+    return _with_shot(text, screenshot_after, None, 0 if settle_ms is None else settle_ms)
+
+
+# ---------------------------------------------------------------------- batch
+
+BATCH_ACTIONS = ["click", "move", "drag", "scroll", "type", "keys", "wait",
+                 "wait_for", "focus_window"]
+MAX_BATCH_STEPS = 50
+
+
+def _step_point(step: dict) -> tuple[int, int] | None:
+    if "to_x" in step and "to_y" in step:
+        return int(step["to_x"]), int(step["to_y"])
+    if "x" in step and "y" in step:
+        return int(step["x"]), int(step["y"])
+    return None
+
+
+def _run_step(step: dict, baseline=None) -> str:
+    action = step.get("action")
+    if action in ("click", "move", "drag", "scroll", "type", "keys"):
+        _require_input()
+
+    if action == "click":
+        button = step.get("button", "left")
+        count = int(step.get("count", 1))
+        input_backend.click(int(step["x"]), int(step["y"]), button=button, count=count)
+        return f"click {button} x{count} at ({step['x']}, {step['y']})"
+    if action == "move":
+        input_backend.move(int(step["x"]), int(step["y"]))
+        return f"move to ({step['x']}, {step['y']})"
+    if action == "drag":
+        input_backend.drag(int(step["from_x"]), int(step["from_y"]),
+                           int(step["to_x"]), int(step["to_y"]),
+                           button=step.get("button", "left"))
+        return f"drag ({step['from_x']}, {step['from_y']}) -> ({step['to_x']}, {step['to_y']})"
+    if action == "scroll":
+        x, y = step.get("x"), step.get("y")
+        direction = step.get("direction", "down")
+        amount = int(step.get("amount", 3))
+        input_backend.scroll(int(x) if x is not None else None,
+                             int(y) if y is not None else None,
+                             direction=direction, amount=amount)
+        return f"scroll {direction} {amount}"
+    if action == "type":
+        text = str(step["text"])
+        note = input_backend.type_text(text, delay=int(step.get("delay_ms", 12)) / 1000.0)
+        return f"type {len(text)} chars ({note})"
+    if action == "keys":
+        try:
+            input_backend.press_sequence(str(step["keys"]))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        return f"keys {step['keys']}"
+    if action == "wait":
+        seconds = max(0.0, min(30.0, float(step.get("seconds", 0.5))))
+        time.sleep(seconds)
+        return f"wait {seconds:g} s"
+    if action == "wait_for":
+        condition = step.get("condition", "screen_stable")
+        timeout = float(step.get("timeout_seconds", 10))
+        met, took = _wait_for(condition, step.get("value"), timeout, baseline)
+        desc = "wait_for " + _describe_wait(condition, step.get("value"), met, took, timeout)
+        if not met:
+            raise ToolError(desc)
+        return desc
+    if action == "focus_window":
+        if not ALLOW_WINDOW_CONTROL:
+            raise ToolError("Window control is disabled in this extension's settings.")
+        try:
+            return f"focus_window: {windows.activate(str(step['window']))}"
+        except windows.WindowError as exc:
+            raise ToolError(str(exc)) from exc
+    raise ToolError(f"Unknown action {action!r}. Use one of: {', '.join(BATCH_ACTIONS)}")
+
+
+@server.tool(
+    "batch",
+    "Run a sequence of actions in one call and get a single screenshot at the "
+    "end. Use it whenever you already know the next few steps - e.g. click a "
+    "field, type, press enter, wait for the page. Stops at the first step "
+    "that fails and reports which one. Each step is an object with 'action' "
+    "plus that action's fields: click {x, y, button?, count?}, move {x, y}, "
+    "drag {from_x, from_y, to_x, to_y, button?}, scroll {direction?, amount?, "
+    "x?, y?}, type {text, delay_ms?}, keys {keys}, wait {seconds}, wait_for "
+    "{condition, value?, timeout_seconds?} (same conditions as the wait_for "
+    "tool; a wait_for screen_changed right after an action compares against "
+    "the screen from before that action), focus_window {window}.",
+    {
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array", "minItems": 1, "maxItems": MAX_BATCH_STEPS,
+                "items": {
+                    "type": "object",
+                    "properties": {"action": {"type": "string", "enum": BATCH_ACTIONS}},
+                    "required": ["action"],
+                },
+            },
+            **SHOT_PROPS,
+        },
+        "required": ["steps"],
+    },
+    annotations={"title": "Batch actions"},
+)
+@_needs("input")
+def tool_batch(steps: list, screenshot_after: str = "monitor",
+               settle_ms: int | None = None):
+    if not isinstance(steps, list) or not steps:
+        raise ToolError("steps must be a non-empty list.")
+    if len(steps) > MAX_BATCH_STEPS:
+        raise ToolError(f"At most {MAX_BATCH_STEPS} steps per batch.")
+
+    t0 = time.monotonic()
+    done: list[str] = []
+    point = None
+    failure = None
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict):
+            failure = f"step {i + 1}: not an object"
+            break
+        nxt = steps[i + 1] if i + 1 < len(steps) else None
+        baseline = None
+        #: screen_changed after an action must compare against the screen
+        #: before it, or a change that lands quickly is never seen.
+        if (isinstance(nxt, dict) and nxt.get("action") == "wait_for"
+                and nxt.get("condition") == "screen_changed"):
+            try:
+                baseline = _frame_signature()
+            except Exception:  # noqa: BLE001 - fall back to no baseline
+                baseline = None
+        try:
+            done.append(f"{i + 1}. " + _run_step(step, step.pop("_baseline", None)))
+        except KeyError as exc:
+            failure = f"step {i + 1} ({step.get('action')}): missing field {exc}"
+            break
+        except Exception as exc:  # noqa: BLE001 - reported to the model
+            failure = f"step {i + 1} ({step.get('action')}) failed: {exc}"
+            break
+        point = _step_point(step) or point
+        if step.get("action") not in ("wait", "wait_for"):
+            time.sleep(min(ACTION_PAUSE, 0.08))
+        if isinstance(nxt, dict) and nxt.get("action") == "wait_for" and baseline is not None:
+            nxt["_baseline"] = baseline
+
+    elapsed = time.monotonic() - t0
+    lines = done[:]
+    if failure:
+        lines.append(f"STOPPED - {failure}. Steps after it were not run.")
+    lines.append(f"({len(done)}/{len(steps)} steps in {elapsed:.1f} s)")
+    text = "\n".join(lines)
+
+    last = steps[len(done) - 1] if done else None
+    settle = settle_ms
+    if settle is None and isinstance(last, dict) and last.get("action") == "wait_for":
+        settle = 0
+    result = _with_shot(text, screenshot_after, point, settle)
+    if failure and isinstance(result, list):
+        result = {"content": result, "isError": True}
+    elif failure:
+        result = {"content": [{"type": "text", "text": result}], "isError": True}
+    return result
 
 
 # ---------------------------------------------------------------------- entry

@@ -294,7 +294,28 @@ python3 scripts/test-gnome-messaging.py
 | `list_applications` | Installed desktop applications, filterable by `query` |
 | `launch_application` | Start an app, or open a file or URL |
 | `notify` | Show a desktop notification |
-| `wait` | Pause while the desktop settles |
+| `wait` | Pause for a fixed time |
+| `wait_for` | Wait on the machine until the screen settles or changes, or a window appears, disappears, or gains focus |
+| `batch` | Run several actions in one call, with one screenshot at the end |
+
+### Fewer round trips
+
+Most of the time in a computer-use loop is spent waiting on the model, not
+on the desktop: a click used to take three model turns (screenshot, click,
+screenshot). Since 1.3.0:
+
+- Every input tool, plus `wait_for` and `batch`, returns a screenshot of the
+  monitor it acted on (`screenshot_after`: `monitor`, `desktop`, or `none`),
+  after a short settle delay (`settle_ms`, default 250).
+- `batch` runs a list of steps (`click`, `move`, `drag`, `scroll`, `type`,
+  `keys`, `wait`, `wait_for`, `focus_window`) and stops at the first failure.
+  A `wait_for screen_changed` step compares against the screen from before
+  the step ahead of it, so a fast change is not missed.
+- `wait_for` polls locally instead of in screenshot-and-check turns.
+  `screen_stable` means nothing has changed for `LCU_STABLE_MS` (400 ms);
+  small changes such as a blinking caret are ignored.
+- Every screenshot reports how long capture and encoding took, and logs it,
+  so you can see what the desktop side costs.
 
 ### Coordinates
 
@@ -333,6 +354,8 @@ when running the server directly:
 | Maximum screenshot dimension | `LCU_MAX_IMAGE_DIM` | `1400` | Lower costs fewer tokens; higher keeps small text legible |
 | Maximum screenshot pixels | `LCU_MAX_IMAGE_PIXELS` | `800000` | Second cap, applied with the dimension limit; keeps cost independent of aspect ratio |
 | Input backend | `LCU_INPUT_BACKEND` | `auto` | `auto`, `uinput`, `ydotool`, or `xdotool` |
+| Settle time before an action's screenshot | `LCU_SETTLE_MS` | `250` | Environment variable only |
+| Quiet time that counts as a settled screen | `LCU_STABLE_MS` | `400` | Environment variable only |
 
 ## Troubleshooting
 
