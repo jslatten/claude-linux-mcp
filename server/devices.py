@@ -28,8 +28,11 @@ ACTION = "action (background)"
 EDITABLE_TEXT = "editable-text (background)"
 
 #: How long the indicator is up before the first event, so the user sees it
-#: before anything moves.
-LEAD_SECONDS = 0.12
+#: before anything moves. Paid only when the devices have been idle for
+#: IDLE_SECONDS: in a run of steps the border is already up (or has only just
+#: gone), so the user has already been told.
+LEAD_SECONDS = 0.05
+IDLE_SECONDS = 2.0
 #: How long it stays after the last event. A following step or call inside
 #: this window keeps it up without a flicker.
 LINGER_MS = 300
@@ -45,13 +48,20 @@ class UserMoved(Exception):
     """The pointer is not where this server left it."""
 
 
-_state: dict = {"visible_until": 0.0, "expected": None, "used": [], "shown": False}
+_state: dict = {"visible_until": 0.0, "expected": None, "used": [], "shown": False,
+                "last_engaged": 0.0}
 
 
 def begin_call() -> None:
     """Start a new tool call: forget the previous call's pointer and methods."""
     _state["expected"] = None
     _state["used"] = []
+    _state["call"] = object()
+
+
+def call_token() -> object:
+    """Changes with every tool call, for caches that last one call."""
+    return _state.setdefault("call", object())
 
 
 def note(kind: str) -> None:
@@ -80,7 +90,10 @@ def engage(kind: str, point: tuple[int, int] | None = None) -> None:
     if not _helper_has("ShowIndicator"):
         return
     x, y = point if point is not None else (-1, -1)
-    newly = time.monotonic() >= _state["visible_until"]
+    now = time.monotonic()
+    newly = (now >= _state["visible_until"]
+             and now - _state["last_engaged"] > IDLE_SECONDS)
+    _state["last_engaged"] = now
     try:
         gnome_helper.call("ShowIndicator", "(iii)", (int(x), int(y), FAILSAFE_MS),
                           "()", timeout=2.0)
@@ -97,6 +110,7 @@ def release() -> None:
     if not _state["shown"]:
         return
     _state["shown"] = False
+    _state["last_engaged"] = time.monotonic()
     _state["visible_until"] = time.monotonic() + LINGER_MS / 1000.0 - 0.05
     try:
         gnome_helper.call("HideIndicator", "(i)", (LINGER_MS,), "()", timeout=2.0)

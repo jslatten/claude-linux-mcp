@@ -2,7 +2,7 @@
   "manifest_version": "0.2",
   "name": "linux-computer-use",
   "display_name": "Linux Computer Use",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "Control a Linux desktop: screenshots, mouse, keyboard, windows, clipboard, and applications.",
   "long_description": "Gives Claude the ability to see and control a Linux desktop, closing the gap left by the Windows, macOS, and Android computer-use integrations.\n\nWorks on both Wayland and X11, across GNOME, KDE Plasma, and wlroots compositors (sway, Hyprland). Screen capture uses the XDG desktop portal on modern Wayland sessions, falling back to grim, GNOME Shell, Spectacle, or X11 tools as appropriate. Input is injected through a virtual absolute-positioning device created directly on /dev/uinput, which is compositor-independent and immune to pointer acceleration, so clicks land exactly where they are aimed. ydotool and xdotool are supported as fallbacks.\n\nWindow management on GNOME Wayland requires the bundled GNOME Shell helper extension, since GNOME exposes no window API to applications; KDE needs nothing installed: the server runs scripts inside KWin over D-Bus. sway and Hyprland use their native IPC.",
   "author": {
@@ -38,7 +38,8 @@
         "LCU_ALLOW_INSTALL": "${user_config.allow_install}",
         "LCU_MAX_IMAGE_DIM": "${user_config.max_image_dimension}",
         "LCU_INPUT_BACKEND": "${user_config.input_backend}",
-        "LCU_MAX_IMAGE_PIXELS": "${user_config.max_image_pixels}"
+        "LCU_MAX_IMAGE_PIXELS": "${user_config.max_image_pixels}",
+        "LCU_RECORD": "${user_config.record_file}"
       }
     }
   },
@@ -130,6 +131,18 @@
     {
       "name": "read_element_text",
       "description": "Read the text of a field, editor or label through the accessibility interface."
+    },
+    {
+      "name": "menu_select",
+      "description": "Run a menu command by its path, e.g. \"File > Save As\", in the background"
+    },
+    {
+      "name": "find_text",
+      "description": "Find text on screen by OCR and return its position"
+    },
+    {
+      "name": "read_screen_text",
+      "description": "Read the text in a window or region by OCR"
     }
   ],
   "tools_generated": false,
@@ -186,6 +199,13 @@
       "description": "Which input injection method to use. 'auto' prefers the built-in uinput device, then ydotool, then xdotool.",
       "default": "auto",
       "required": false
+    },
+    "record_file": {
+      "type": "string",
+      "title": "Record actions to file",
+      "description": "Optional path of a file to append one JSON line per tool call to (arguments, time taken, result text, image sizes), for benchmarking. Leave empty to record nothing.",
+      "required": false,
+      "default": ""
     }
   },
   "compatibility": {

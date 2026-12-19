@@ -224,7 +224,7 @@ need nothing extra either.
 scripts/build.sh
 ```
 
-This produces `dist/linux-computer-use-1.2.0.mcpb`. Install it by dragging the
+This produces `dist/linux-computer-use-1.6.0.mcpb`. Install it by dragging the
 file onto Claude Desktop's **Settings → Extensions** pane.
 
 To use it with Claude Code instead:
@@ -282,7 +282,7 @@ python3 scripts/test-gnome-messaging.py
 | `screenshot` | Capture the desktop, one monitor, or a region |
 | `click` | Click at desktop coordinates, single/double/triple, any button; names the window it hit |
 | `move_mouse` | Move the pointer without clicking |
-| `drag` | Press, drag, and release between two points |
+| `drag` | Press, drag, and release between two points (`duration_ms`, `steps`; 120 ms by default) |
 | `scroll` | Scroll in any direction, optionally over a target |
 | `type_text` | Type literal text |
 | `press_keys` | Key combinations like `ctrl+s`, `alt+Tab`, `ctrl+a Delete` |
@@ -295,12 +295,15 @@ python3 scripts/test-gnome-messaging.py
 | `launch_application` | Start an app, or open a file or URL |
 | `notify` | Show a desktop notification |
 | `wait` | Pause for a fixed time |
-| `wait_for` | Wait on the machine until the screen settles or changes, or a window appears, disappears, or gains focus |
+| `wait_for` | Wait on the machine until an element, dialog or text appears or goes, a window appears, disappears, or gains focus, or the screen settles or changes |
 | `batch` | Run several actions in one call, with one screenshot at the end |
 | `list_elements` | A window's controls from its accessibility tree, one line each |
 | `click_element` | Press a control by name, in the background where it has an accessibility action |
 | `type_element` | Put text into a field or editor without the keyboard (background) |
 | `read_element_text` | Read a field, editor or label without a screenshot |
+| `menu_select` | Run a menu command by path (`File > Save As`) in one call, in the background |
+| `find_text` | Locate text on screen by OCR (for apps without an accessibility tree) |
+| `read_screen_text` | Read the text of a window or region by OCR |
 
 ### Fewer round trips
 
@@ -308,10 +311,23 @@ Most of the time in a computer-use loop is spent waiting on the model, not
 on the desktop. The server tries to make each call carry as much as it can:
 
 - **State comes back with every action.** Input tools report which window has
-  focus, whether that changed, and any dialog or window that appeared or
-  closed - enough to confirm an action from text. `screenshot_after` is
-  `monitor` (default), `window` (just the window acted on), `desktop`, or
-  `none`; `none` plus the state report is the cheapest way to verify.
+  focus, whether that changed, any dialog or window that appeared or closed,
+  and the focused element (`Focused element: entry "Name" = "value"`) -
+  enough to confirm an action from text. The report is read once the
+  application has settled: the wait ends as soon as a window opens or closes,
+  or once the application has drawn nothing for 120 ms (the helper's
+  compositor signal), so a dialog that opens 150 ms after a key is reported
+  and a background press that the toolkit handles later is finished.
+  `watch: {window?, name?, role?}` adds an element's text before and after
+  (`Watched text: "98÷7" -> "14"`).
+- **Images show what changed.** `screenshot_after` is `changed` (default for
+  actions that name their window): the areas of that application that
+  changed, cropped at 1:1 with their desktop offsets - separate areas for,
+  say, a stroke on a canvas and a number in the status bar - or the text
+  `No visible change`; the whole window when most of it changed. Also
+  `window` (default otherwise), `region` (`screenshot_region`), `monitor`,
+  `desktop`, `none`. A covered window is said to be covered instead of
+  capturing whatever is on top of it.
 - **Clicks cannot silently land on the wrong window.** `list_windows` reports a
   real `stack_index` (front first). With the v5 helper the compositor is asked
   which window a click at the point reaches (`WindowAt`, a stage pick - the
@@ -322,17 +338,35 @@ on the desktop. The server tries to make each call carry as much as it can:
   click/move/drag/scroll/type/keys takes `window` (raise it first, refuse if it
   still is not on top) or `expect_window` (refuse unless it already is). A
   modal dialog over the target is called out. Refusals say nothing was clicked.
-- **`batch`** runs a list of steps (`click`, `move`, `drag`, `scroll`, `type`,
-  `keys`, `wait`, `wait_for`, `focus_window`, `click_element`, `assert`,
-  `if_window`, `type_element`, `read_element_text`) and stops at the first
-  failure, reporting per-step time. `assert {focused | window_exists |
-  window_gone | dialog}` fails fast; `if_window {value, condition, then,
-  else}` branches on a window being there.
+- **`batch`** runs a list of steps (`click`, `move`, `drag`, `path`,
+  `pointer_down`, `pointer_up`, `scroll`, `type`, `keys`, `wait`, `wait_for`,
+  `focus_window`, `click_element`, `type_element`, `read_element_text`,
+  `menu_select`, `find_text`, `assert`, `if_window`) and stops at the first
+  failure, reporting per-step time. `path {points, smooth?}` draws a line,
+  curve or freehand stroke in one step (a spline through the points with
+  `smooth`). `origin`, `origin_window` or `origin_element` (e.g. a canvas)
+  makes every coordinate in the batch relative to that point. `assert
+  {focused | window_exists | window_gone | dialog}` fails fast; `if_window
+  {value, condition, then, else}` branches on a window being there. Repeated
+  details (the window a click landed on, the window an element is in) are
+  said once per batch.
+- **`menu_select {window, path}`** runs `Image > Resize / Scale` through the
+  accessibility tree with no pointer - Qt runs a closed menu's items
+  directly; GTK 4 popover menus, whose items publish no names, are read by
+  OCR within each item's bounds and then run through their action.
+- **`wait_for`** has accessibility conditions that hold the moment the UI
+  does: `element_exists` / `element_gone {window, name?, role?}`, `dialog
+  {value?, window?}`, `text_equals` / `text_contains {window, name?, value}`.
 - **`list_elements` / `click_element`** use the accessibility tree (AT-SPI) to
   list controls (one compact line each: `12 button "3" 3180,958 64x44`, with
   GTK's duplicate entries merged; `verbose` for JSON) and to activate one by
-  name. Needs `python3-gi` and the AT-SPI bus; unsupported apps fall back to
-  coordinates.
+  name. A listing returns a token; `since: "<token>"` lists only what was
+  added, removed or changed. Positions are corrected for a title bar the
+  application draws above its own coordinates (Qt on GNOME: 38 px), so
+  KolourPaint's palette cells are clicked where they are. In a table or
+  list, where the accessibility action only selects a cell, `click_element`
+  clicks it instead. Needs `python3-gi` and the AT-SPI bus; unsupported apps
+  fall back to `find_text` (OCR, needs `tesseract`) or coordinates.
 - **Dialogs inside windows are reported.** libadwaita draws "Save Changes?"
   inside the parent window, where the window list cannot see it; after each
   action the focused window's accessibility tree is checked and a result says
@@ -367,11 +401,15 @@ The agent can operate background windows while the user keeps working:
 - Every result ends with `Input: ...`: `action (background)`,
   `editable-text (background)`, `pointer` or `keyboard`.
 
-When the real pointer or keyboard is used, the v5 helper shows a thin accent
+When the real pointer or keyboard is used, the helper shows a thin accent
 border around that monitor, with a small "Claude is using the mouse and
-keyboard" tab, about 120 ms before the first event and until about 300 ms
-after the last (no flicker between steps or back-to-back calls; it takes
-itself down after 10 s if the server goes away). It never takes input and is
+keyboard" tab, until about 300 ms after the last event (no flicker between
+steps or back-to-back calls; it takes itself down after 10 s if the server
+goes away). After 2 s without input it goes up 50 ms before the first event.
+Up to helper v6 the border was a monitor-sized blurred shadow that stalled
+GNOME Shell - and every click's compositor checks behind it - for 250-550 ms
+each time it appeared; v7 draws four plain strips and keeps them between
+uses. It never takes input and is
 hidden for every capture, so it never appears in screenshots. Within a batch,
 the pointer is compared with where the server last left it before each
 pointer step; if the user has moved it, the batch stops with
@@ -406,7 +444,29 @@ an older helper) the previous path runs unchanged. Reinstall with
 
 `python3 -m unittest discover -s tests -t .` runs the desktop-free unit tests.
 `python3 scripts/benchmark.py` times captures on the live desktop (read-only);
-`--input` adds batch timings and moves the real mouse.
+`--input` adds batch timings and moves the real mouse. `--tasks all` (or
+`calc,editor,menu,draw,covered,interference`) runs the task suite: each task
+opens its own windows, makes the calls an agent would, discards what it
+made, and reports calls (= round trips), tool time and approximate tokens.
+On GNOME 50 with helper v7:
+
+| Task | Calls | Tool time | Tokens |
+|---|---|---|---|
+| calc (98÷7, 12×34 by name, background, read by `watch`) | 2 | 2.0 s | ~310 |
+| editor (insert, replace, read back, close and discard) | 2 | 1.6 s | ~470 |
+| menu (Image > Resize / Scale, 600x400, OK, quit and discard) | 3 | 3.9 s | ~600 |
+| draw (canvas resize, the cat in one batch of 22 paths, quit) | 4 | 4.3 s | ~1600 |
+| covered (real click on a covered calculator, then cleanup) | 2 | 3.9 s | ~290 |
+| interference (user moves the mouse mid-batch: the batch stops) | 1 | 0.9 s | ~170 |
+
+Most of the time left is the applications' own: GNOME Calculator works
+through queued presses at ~50 ms each, and a Qt menu command that opens a
+dialog never replies (the server waits 300 ms for it). Raising a covered
+window costs ~50 ms.
+
+Setting `LCU_RECORD` (the "Record actions to file" setting) appends one JSON
+line per tool call - arguments, time, result text and image sizes - for
+building benchmarks from real sessions.
 
 ### Coordinates
 

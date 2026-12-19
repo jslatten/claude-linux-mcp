@@ -231,6 +231,40 @@ def _value(node, role) -> str | None:
         return None
 
 
+def content_offset(frame, win: dict) -> tuple[int, int, str | None]:
+    """Where the application's coordinate origin sits inside the WM frame.
+
+    AT-SPI reports positions relative to the area the application itself
+    measures from, and the window manager reports the frame around it. They
+    agree for most windows. A Qt application on GNOME draws its own title bar
+    above the area it measures from (KolourPaint: frame 1920x1080, content
+    1920x1042), so every element came out exactly the title bar's height too
+    high; an X11 window's title bar is drawn by the window manager, which
+    reports exactly where its content starts. Returns (dx, dy, note): the
+    offset to add, and a note when it had to be inferred or could not be
+    found.
+    """
+    box = _extents(frame)
+    if box is None:
+        return 0, 0, None
+    fw, fh = int(win.get("width", 0)), int(win.get("height", 0))
+    if abs(box.width - fw) <= 2 and abs(box.height - fh) <= 2:
+        return 0, 0, None
+    client = win.get("client")
+    if client and abs(box.width - client["width"]) <= 2 \
+            and abs(box.height - client["height"]) <= 2:
+        return (int(client["x"]) - int(win["x"]), int(client["y"]) - int(win["y"]),
+                None)
+    extra_h = fh - box.height
+    if abs(box.width - fw) <= 2 and 10 <= extra_h <= 80:
+        return 0, extra_h, (f"positions were moved down {extra_h} px for the title "
+                            "bar the application draws above its content")
+    return 0, 0, (f"the application reports a {box.width}x{box.height} window but the "
+                  f"window manager says {fw}x{fh}; element positions may be off by "
+                  "the difference - check against a screenshot before clicking "
+                  "small targets by coordinates")
+
+
 def collect(frame, origin: tuple[int, int], frame_size: tuple[int, int] | None = None,
             ) -> tuple[list[dict], dict]:
     """Interactive, visible elements under a frame, in desktop coordinates.
@@ -313,6 +347,7 @@ def collect(frame, origin: tuple[int, int], frame_size: tuple[int, int] | None =
                     primary = _primary(actions)
                     if primary is not None:
                         item["_action"] = primary
+                        item["_action_name"] = dict(actions).get(primary, "")
                     found.append(item)
             for i in range(node.get_child_count()):
                 child = node.get_child_at_index(i)
@@ -324,6 +359,40 @@ def collect(frame, origin: tuple[int, int], frame_size: tuple[int, int] | None =
     walk(frame, 0)
     info["visited"] = visited[0]
     return found, info
+
+
+#: How long an action may take to be acknowledged. Qt answers an action only
+#: after the slot it triggers returns, and a slot that opens a modal dialog
+#: (QDialog::exec) returns when the dialog closes - so a press that opens a
+#: dialog gets no reply at all while the dialog is up. Waiting the general 2 s
+#: timeout for that is pure loss; the window list says what happened.
+ACTION_REPLY_MS = 300
+
+#: Set by run_action: "ok", "refused", or "no_reply" (the application took
+#: the action but did not answer - usually because it opened a modal dialog).
+last_action: list = ["ok"]
+
+
+def run_action(node, action: int) -> bool:
+    """Run an action on a node. True if it ran or was taken without a reply."""
+    _init()
+    iface = node.get_action_iface()
+    if iface is None:
+        last_action[0] = "refused"
+        return False
+    Atspi.set_timeout(ACTION_REPLY_MS, ACTION_REPLY_MS)
+    try:
+        ok = bool(iface.do_action(action))
+        last_action[0] = "ok" if ok else "refused"
+        return ok
+    except GLib.Error as exc:
+        if "reply" in (exc.message or "").lower():
+            last_action[0] = "no_reply"
+            return True
+        last_action[0] = "refused"
+        return False
+    finally:
+        Atspi.set_timeout(2000, 4000)
 
 
 def do_action(frame, path: tuple, action: int) -> bool:
@@ -340,10 +409,170 @@ def do_action(frame, path: tuple, action: int) -> bool:
             node = node.get_child_at_index(index)
             if node is None:
                 return False
-        iface = node.get_action_iface()
-        return bool(iface and iface.do_action(action))
+        return run_action(node, action)
     except GLib.Error:
         return False
+
+
+# --------------------------------------------------------------------- menus
+
+
+def _menu_norm(text: str) -> str:
+    """A menu label as typed by a person: no mnemonic marks, ellipsis, case,
+    or shortcut text."""
+    text = (text or "").split("\t")[0]
+    text = text.replace("&", "").replace("_", "").replace("…", "").replace("...", "")
+    return " ".join(text.lower().split()).rstrip(":").strip()
+
+
+def app_roots(frame) -> list:
+    """Every top-level of the application frame belongs to, frame first.
+
+    Menus and popovers are often top-levels of their own (GTK popovers, Qt
+    popups once shown), so a search for a menu item has to look beyond the
+    window it was opened from.
+    """
+    roots = [frame]
+    try:
+        app = frame.get_parent()
+        for i in range(app.get_child_count() if app else 0):
+            child = app.get_child_at_index(i)
+            if child is not None and child != frame:
+                roots.append(child)
+    except GLib.Error:
+        pass
+    return roots
+
+
+_MENU_ROLE_NAMES = ("MENU", "MENU_ITEM", "CHECK_MENU_ITEM", "RADIO_MENU_ITEM",
+                    "MENU_BAR", "POPUP_MENU")
+_OPENER_ROLE_NAMES = ("PUSH_BUTTON", "TOGGLE_BUTTON", "MENU_BUTTON")
+
+
+def find_menu_item(roots: list, label: str, under=None, openers: bool = False,
+                   budget: float = 0.8):
+    """The menu item called label: below `under` if given, else anywhere.
+
+    Hidden menus are searched too - Qt keeps a closed menu's items in the
+    tree and runs them without the menu being open - but a showing match is
+    preferred over a hidden one. With openers, buttons count as well (a GTK
+    application's "Main Menu" button). Returns the node or None.
+    """
+    _init()
+    want = _menu_norm(label)
+    menu_roles = _role_set(*_MENU_ROLE_NAMES)
+    roles = menu_roles | (_role_set(*_OPENER_ROLE_NAMES) if openers else frozenset())
+    deadline = time.monotonic() + budget
+    hidden = None
+    inert = None
+    stack = list(reversed([under] if under is not None else roots))
+    seen = 0
+    while stack and time.monotonic() < deadline and seen < 6000:
+        node = stack.pop()
+        seen += 1
+        try:
+            role = node.get_role()
+            if role in roles and node is not under:
+                name = _menu_norm(node.get_name() or _label_text(node, 80))
+                if name == want:
+                    #: GTK publishes a menu button twice, the outer node
+                    #: without an action; the one that can be pressed wins.
+                    if not node_actions(node):
+                        inert = inert or node
+                    elif _showing(node):
+                        return node
+                    else:
+                        hidden = hidden or node
+            # Inside a menu the hidden items are what is wanted; elsewhere an
+            # invisible subtree is a page or tab that is not shown.
+            if node is not under and role not in menu_roles and not _showing(node) \
+                    and node not in roots:
+                continue
+            kids = [node.get_child_at_index(i) for i in range(node.get_child_count())]
+            stack.extend(reversed([k for k in kids if k is not None]))
+        except GLib.Error:
+            continue
+    return hidden or inert
+
+
+def nameless_menu_items(roots: list, budget: float = 0.4) -> list[tuple]:
+    """Showing menu items that publish no name: (node, x, y, w, h) in window
+    coordinates. GTK 4's popover menus (GNOME 50) publish every item of the
+    main menu this way, so the only way to tell them apart is what they show.
+    """
+    _init()
+    roles = _role_set("MENU_ITEM", "CHECK_MENU_ITEM", "RADIO_MENU_ITEM")
+    out = []
+    deadline = time.monotonic() + budget
+    stack = list(roots)
+    while stack and time.monotonic() < deadline:
+        node = stack.pop()
+        try:
+            if node not in roots and not _showing(node):
+                continue
+            if node.get_role() in roles:
+                if not (node.get_name() or _label_text(node, 40)):
+                    box = _extents(node)
+                    if box is not None and box.width > 0 and box.height > 0:
+                        out.append((node, box.x, box.y, box.width, box.height))
+                continue
+            stack.extend(c for c in (node.get_child_at_index(i)
+                                     for i in range(node.get_child_count())) if c)
+        except GLib.Error:
+            continue
+    return out
+
+
+def node_actions(node) -> list[str]:
+    try:
+        iface = node.get_action_iface()
+        return [iface.get_action_name(i) or "" for i in range(iface.get_n_actions())] \
+            if iface else []
+    except GLib.Error:
+        return []
+
+
+def menu_action(node, final: bool) -> int | None:
+    """Index of the action that opens (or, for the last item, runs) a menu node."""
+    names = [n.lower() for n in node_actions(node)]
+    order = (("press", "click", "activate", "toggle", "trigger", "check", "uncheck",
+              "select", "showmenu", "open") if final else
+             ("showmenu", "open", "expand", "click", "press", "activate", "toggle"))
+    for wanted in order:
+        for i, name in enumerate(names):
+            if name.startswith(wanted):
+                return i
+    return 0 if names else None
+
+
+def describe_node(node) -> str:
+    try:
+        return f'{node.get_role_name()} "{(node.get_name() or "")[:50]}"'
+    except GLib.Error:
+        return "element"
+
+
+def menu_children(node, limit: int = 30) -> list[str]:
+    """Names of the items in the menu under node, for an error message."""
+    out: list[str] = []
+    roles = _role_set("MENU_ITEM", "CHECK_MENU_ITEM", "RADIO_MENU_ITEM", "MENU")
+    stack = [node]
+    seen = 0
+    while stack and len(out) < limit and seen < 400:
+        cur = stack.pop(0)
+        seen += 1
+        try:
+            if cur is not node and cur.get_role() in roles:
+                name = (cur.get_name() or "").strip()
+                if name:
+                    out.append(name)
+                if cur.get_role() != Atspi.Role.MENU:
+                    continue
+            stack.extend(c for c in (cur.get_child_at_index(i)
+                                     for i in range(cur.get_child_count())) if c)
+        except GLib.Error:
+            continue
+    return out
 
 
 #: Labels toolkits use on their own to say "modified": GNOME Text Editor shows
@@ -475,6 +704,21 @@ def _dialog_info(node, deadline: float) -> dict:
     return info
 
 
+def _focus_info(node, role) -> dict:
+    """Role, name and (for text) value of the element with keyboard focus."""
+    info = {"role": node.get_role_name(), "name": (node.get_name() or "").strip()[:60]}
+    if not info["name"] and role not in (Atspi.Role.TEXT, Atspi.Role.ENTRY):
+        info["name"] = _label_text(node, 60)
+    try:
+        if role != Atspi.Role.PASSWORD_TEXT and node.get_text_iface() is not None:
+            count = Atspi.Text.get_character_count(node)
+            text = Atspi.Text.get_text(node, 0, min(count, 60))
+            info["value"] = text + ("…" if count > 60 else "")
+    except GLib.Error:
+        pass
+    return info
+
+
 def inspect_window(frame, budget: float = 0.2) -> dict:
     """What a window shows that the compositor does not know about.
 
@@ -485,6 +729,7 @@ def inspect_window(frame, budget: float = 0.2) -> dict:
                   rather than in a window of its own, so the window list never
                   shows it.
     unsaved       a 'modified' marker in the header (see unsaved_marker).
+    focus         role, name and value of the element with keyboard focus.
     header_title  the title shown in the header bar. Applications do not always
                   update their window title: GNOME Text Editor keeps the title
                   of a closed draft after the window has gone back to "Text
@@ -499,7 +744,8 @@ def inspect_window(frame, budget: float = 0.2) -> dict:
     #: "Basic" mode switch sits where a title would), not a title.
     controls = _role_set("PUSH_BUTTON", "TOGGLE_BUTTON", "MENU", "MENU_ITEM",
                          "COMBO_BOX", "PAGE_TAB", "LIST_ITEM", "LINK")
-    out: dict = {"dialogs": [], "unsaved": False, "header_title": None, "complete": True}
+    out: dict = {"dialogs": [], "unsaved": False, "header_title": None, "complete": True,
+                 "focus": None}
     frame_box = _extents(frame)
     width = frame_box.width if frame_box is not None else 0
     header: list[tuple[int, str]] = []
@@ -520,9 +766,12 @@ def inspect_window(frame, budget: float = 0.2) -> dict:
             out["complete"] = False
             return
         try:
-            if depth > 0 and not _showing(node):
+            states = node.get_state_set()
+            if depth > 0 and not states.contains(Atspi.StateType.SHOWING):
                 return
             role = node.get_role()
+            if depth > 0 and out["focus"] is None and states.contains(Atspi.StateType.FOCUSED):
+                out["focus"] = _focus_info(node, role)
             if depth > 0 and role in dialogs_roles:
                 out["dialogs"].append(_dialog_info(node, deadline + 0.1))
                 return
@@ -613,6 +862,22 @@ def text_nodes(frame, origin: tuple[int, int], editable_only: bool = False,
 
     walk(frame, 0, ())
     return found, complete[0]
+
+
+def same_node(frame, path: tuple, role: str, name: str) -> bool:
+    """Whether the node at path still has this role and name - a cheap check
+    that an earlier reading of the tree is still good for it."""
+    _init()
+    try:
+        node = frame
+        for index in path:
+            node = node.get_child_at_index(index)
+            if node is None:
+                return False
+        return node.get_role_name() == role and (node.get_name() or "") == name \
+            or (not node.get_name() and bool(name))  # names read from a label
+    except GLib.Error:
+        return False
 
 
 def _resolve(frame, path: tuple):

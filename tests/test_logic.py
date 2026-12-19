@@ -313,3 +313,140 @@ class Popups(unittest.TestCase):
         target = win(1, "App", pid=10)
         menu = {"id": "5", "pid": 10, "window_type": 9, "transient_for": "1", "app": "App"}
         self.assertIn('menu/popup of "App"', ws.click_context([target], 5, 5, hit=menu))
+
+
+class Strokes(unittest.TestCase):
+    def test_interpolated_path_has_no_big_gaps_and_enough_events(self):
+        from backends import input as inp
+        route = inp._interpolate([(0, 0), (100, 0)], 8, 12.0)
+        self.assertEqual(route[0], (0, 0))
+        self.assertEqual(route[-1], (100, 0))
+        gaps = [abs(b[0] - a[0]) for a, b in zip(route, route[1:])]
+        self.assertLessEqual(max(gaps), 12)
+        short = inp._interpolate([(0, 0), (10, 0)], 8, 12.0)
+        self.assertGreaterEqual(len(short) - 1, 8)
+
+    def test_spline_passes_through_every_point(self):
+        from backends import input as inp
+        pts = [(0, 0), (50, 40), (100, 0), (150, 40)]
+        curve = inp.catmull_rom(pts)
+        for p in pts:
+            self.assertIn(p, curve)
+        self.assertGreater(len(curve), len(pts))
+
+    def test_path_presses_once_and_releases_at_the_end(self):
+        from backends import input as inp
+        events = []
+
+        class Fake:
+            def move(self, x, y): events.append(("move", x, y))
+            def button(self, b, down): events.append(("down" if down else "up", b))
+        with mock.patch.object(inp, "get_backend", return_value=Fake()), \
+                mock.patch.object(inp.time, "sleep"):
+            sent = inp.path([(0, 0), (30, 0), (30, 30)])
+        self.assertEqual(events[0], ("move", 0, 0))
+        self.assertEqual(events[1], ("down", "left"))
+        self.assertEqual(events[-1], ("up", "left"))
+        self.assertEqual(events[-2], ("move", 30, 30))
+        self.assertEqual(sent, sum(1 for e in events if e[0] == "move") - 1)
+
+
+class BatchOrigin(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import main
+        cls.main = main
+
+    def test_every_coordinate_field_is_shifted(self):
+        step = {"action": "drag", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4,
+                "points": [[5, 6]], "region": {"x": 7, "y": 8, "width": 9, "height": 9}}
+        out = self.main._to_desktop(step, (100, 200))
+        self.assertEqual((out["from_x"], out["from_y"], out["to_x"], out["to_y"]),
+                         (101, 202, 103, 204))
+        self.assertEqual(out["points"], [[105, 206]])
+        self.assertEqual((out["region"]["x"], out["region"]["y"]), (107, 208))
+        self.assertEqual(step["from_x"], 1, "the caller's step is not modified")
+
+    def test_no_origin_is_a_no_op(self):
+        step = {"action": "click", "x": 1, "y": 2}
+        self.assertIs(self.main._to_desktop(step, (0, 0)), step)
+
+    def test_results_show_relative_points(self):
+        self.assertEqual(self.main._xy({"origin": (100, 50)}, 130, 70), "(30, 20)")
+
+    def test_repeated_landing_text_is_shortened(self):
+        ctx = {}
+        first = self.main._brief_landed(ctx, ' - on "Calc" (calc)')
+        self.assertEqual(first, ' - on "Calc" (calc)')
+        self.assertEqual(self.main._brief_landed(ctx, ' - on "Calc" (calc)'), " - same window")
+
+
+class ChangedAreas(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import main
+        cls.main = main
+
+    def test_far_apart_changes_are_separate_areas(self):
+        if not self.main.stability.HAVE_PIL:
+            self.skipTest("needs Pillow")
+        from PIL import Image, ImageDraw
+        mask = Image.new("L", (400, 300), 0)
+        draw = ImageDraw.Draw(mask)
+        draw.rectangle([10, 10, 40, 30], fill=255)
+        draw.rectangle([300, 250, 320, 260], fill=255)
+        boxes = sorted(self.main._change_clusters(mask, 16))
+        self.assertEqual(len(boxes), 2)
+        self.assertEqual(boxes[0], (10, 10, 41, 31))
+        self.assertEqual(boxes[1], (300, 250, 321, 261))
+
+    def test_nearby_changes_are_one_area(self):
+        if not self.main.stability.HAVE_PIL:
+            self.skipTest("needs Pillow")
+        from PIL import Image, ImageDraw
+        mask = Image.new("L", (400, 300), 0)
+        draw = ImageDraw.Draw(mask)
+        draw.rectangle([10, 10, 20, 20], fill=255)
+        draw.rectangle([30, 10, 40, 20], fill=255)
+        self.assertEqual(len(self.main._change_clusters(mask, 16)), 1)
+
+    def test_covering_window_is_found(self):
+        target = win(1, "Calc", x=100, y=100, w=200, h=200, stack=1, pid=1)
+        cover = win(2, "Big", x=0, y=0, w=1000, h=1000, stack=2, pid=2)
+        beside = win(3, "Side", x=500, y=0, w=100, h=100, stack=3, pid=3)
+        self.assertIs(self.main._covering([target, cover, beside], target), cover)
+        self.assertIsNone(self.main._covering([target, beside], target))
+
+
+class ElementListings(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import main
+        cls.main = main
+
+    def test_since_reports_only_differences(self):
+        m = self.main
+        w = win(9, "App")
+        a = {"role": "button", "name": "OK", "x": 1, "y": 1, "width": 5, "height": 5,
+             "_path": (0,), "actions": ["click"]}
+        b = dict(a, name="Cancel", _path=(1,))
+        token = m._remember_listing(w, [a, b])
+        c = dict(a, name="Apply", _path=(2,))
+        b2 = dict(b, states=["disabled"])
+        text = m._listing_changes(w, [a, b2, c], token, "L999", [])
+        self.assertIn("1 added, 0 removed, 1 changed", text)
+        self.assertIn('+ 2 button "Apply"', text)
+        self.assertIn('~ 1 button "Cancel"', text)
+        self.assertNotIn('"OK"', text)
+
+    def test_unknown_token_is_refused(self):
+        with self.assertRaises(self.main.ToolError):
+            self.main._listing_changes(win(9, "App"), [], "nope", "L1", [])
+
+
+class MenuLabels(unittest.TestCase):
+    def test_labels_match_as_typed(self):
+        from backends import atspi
+        self.assertEqual(atspi._menu_norm("Resize / Scale..."), "resize / scale")
+        self.assertEqual(atspi._menu_norm("&Save As…"), "save as")
+        self.assertEqual(atspi._menu_norm("_Open\tCtrl+O"), "open")
