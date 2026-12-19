@@ -194,3 +194,122 @@ class BatchEngine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PickedClicks(unittest.TestCase):
+    """What a result says a click reached, when the compositor picked it."""
+
+    def setUp(self):
+        self.calc = win(1, "Calculator", x=100, y=100, w=300, h=500, stack=5, app="Calculator")
+        self.editor = win(2, "notes - Text Editor", x=0, y=0, w=1280, h=700, stack=1,
+                          app="TextEditor", focused=True, maximized=True)
+        self.wins = [self.calc, self.editor]
+
+    def test_pick_overrides_a_wrong_stacking_list(self):
+        # The list says Calculator is on top; the compositor says the editor.
+        text = ws.click_context(self.wins, 200, 200, hit={"id": "2"})
+        self.assertIn('on "notes - Text Editor"', text)
+        self.assertIn("above \"Calculator\"", text)
+
+    def test_shell_and_empty_picks(self):
+        self.assertIn("GNOME Shell (panel)",
+                      ws.click_context(self.wins, 5, 5, hit={"shell": "panel"}))
+        self.assertIn("empty desktop", ws.click_context(self.wins, 5, 5, hit={}))
+
+    def test_covered_text_names_the_coverer(self):
+        text = ws.covered_text(self.calc, {"id": 2}, self.wins, 200, 200)
+        self.assertIn("covered at (200, 200) by", text)
+        self.assertIn("Text Editor", text)
+
+    def test_covered_by_own_dialog(self):
+        dialog = win(3, "Save?", stack=9, transient_for=1, window_type=4)
+        text = ws.covered_text(self.calc, {"id": 3}, self.wins + [dialog], 200, 200)
+        self.assertIn("its own dialog", text)
+
+
+class StaleTitles(unittest.TestCase):
+    def test_header_showing_only_the_app_name_means_stale(self):
+        self.assertTrue(ws.stale_title("hello (Draft) - Text Editor", "Text Editor"))
+        self.assertTrue(ws.stale_title("a — b — Files", "Files"))
+
+    def test_other_headers_are_not_stale(self):
+        self.assertFalse(ws.stale_title("hello (Draft) - Text Editor", "hello"))
+        self.assertFalse(ws.stale_title("Settings", "Wi-Fi"))
+        self.assertFalse(ws.stale_title("Calculator", "Basic"))
+
+    def test_shown_title_is_matched(self):
+        self.assertTrue(ws.matches(win(1, "old - Text Editor", shown_title="Fresh"), "fresh"))
+
+
+class CompactOutput(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import main
+        cls.main = main
+
+    def test_window_keeps_true_flags_and_drops_the_rest(self):
+        w = win(7, "Doc", focused=True, minimized=False, pid=42, wm_class="x",
+                workspace=0, transient_for=None, on_active_workspace=False)
+        out = self.main._compact_window(w)
+        self.assertTrue(out["focused"])
+        self.assertTrue(out["other_workspace"])
+        for gone in ("minimized", "pid", "wm_class", "workspace", "transient_for",
+                     "window_type"):
+            self.assertNotIn(gone, out)
+
+    def test_element_line(self):
+        el = {"role": "button", "name": "3", "x": 3180, "y": 958, "width": 64,
+              "height": 44, "actions": ["click"]}
+        self.assertEqual(self.main._element_line(el, 12), '12 button "3" 3180,958 64x44')
+        el2 = dict(el, actions=[], states=["disabled"])
+        self.assertEqual(self.main._element_line(el2, 0),
+                         '0 button "3" 3180,958 64x44 [disabled] [no action]')
+        el3 = dict(el, actions=["click", "expand"])
+        self.assertIn("actions: click, expand", self.main._element_line(el3, 0))
+
+    def test_duplicates_merge_keeping_the_pressable_one(self):
+        a = {"role": "toggle button", "name": "Basic", "x": 1, "y": 2, "width": 3, "height": 4}
+        b = dict(a, role="button", _action=0)
+        c = dict(a, name="Other")
+        out = self.main._dedupe([a, b, c])
+        self.assertEqual([e["name"] for e in out], ["Basic", "Other"])
+        self.assertIn("_action", out[0])
+
+    def test_json_is_raw_utf8(self):
+        from mcp_server import dumps
+        self.assertEqual(dumps({"t": "÷ ✓"}), '{"t":"÷ ✓"}')
+
+
+class UserMovedPointer(unittest.TestCase):
+    def test_stops_only_when_moved(self):
+        import devices
+        devices.begin_call()
+        devices.placed((100, 100))
+        with mock.patch.object(devices, "pointer_position", return_value=(102, 99)):
+            devices.check_pointer()
+        with mock.patch.object(devices, "pointer_position", return_value=(400, 300)):
+            with self.assertRaises(devices.UserMoved) as cm:
+                devices.check_pointer()
+        self.assertIn("expected 100,100, found 400,300", str(cm.exception))
+
+    def test_nothing_expected_at_start_of_call(self):
+        import devices
+        devices.begin_call()
+        with mock.patch.object(devices, "pointer_position", return_value=(1, 1)):
+            devices.check_pointer()
+
+
+class Popups(unittest.TestCase):
+    def test_own_menu_is_not_a_cover_but_a_dialog_is(self):
+        target = win(1, "App", pid=10)
+        menu = {"id": "5", "pid": 10, "window_type": 9, "transient_for": "1", "app": "App"}
+        dialog = {"id": "6", "pid": 10, "window_type": 4, "transient_for": "1"}
+        other = {"id": "7", "pid": 99, "window_type": 9}
+        self.assertTrue(ws.part_of(menu, target))
+        self.assertFalse(ws.part_of(dialog, target))
+        self.assertFalse(ws.part_of(other, target))
+
+    def test_click_on_menu_is_described_as_such(self):
+        target = win(1, "App", pid=10)
+        menu = {"id": "5", "pid": 10, "window_type": 9, "transient_for": "1", "app": "App"}
+        self.assertIn('menu/popup of "App"', ws.click_context([target], 5, 5, hit=menu))

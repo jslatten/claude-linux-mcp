@@ -11,6 +11,7 @@ nearer the top), transient_for, window_type, and on_active_workspace.
 
 from __future__ import annotations
 
+import re
 import time
 
 #: GNOME/Mutter window types for dialogs (Meta.WindowType.DIALOG, MODAL_DIALOG).
@@ -60,6 +61,22 @@ def unsaved_hint(title: str) -> bool:
     return bool(t) and (t[0] in "•●*" or t[-1] in "•●*")
 
 
+def stale_title(title: str, shown: str) -> bool:
+    """Whether a header showing `shown` means the window title is out of date.
+
+    Editors title a window "<document> - <App>" and show the document name in
+    the header. A header showing only the application's name while the title
+    still names a document means the document is gone and the application
+    did not update its title (GNOME Text Editor does this after a draft is
+    discarded). Any other difference - a settings page, a folder name - is
+    just a header that shows something else.
+    """
+    parts = re.split(r"\s+[-\u2013\u2014]\s+", title.strip())
+    def norm(text: str) -> str:
+        return "".join(ch for ch in text.lower() if ch.isalnum())
+    return len(parts) >= 2 and bool(norm(shown)) and norm(shown) == norm(parts[-1])
+
+
 def annotate(win: dict) -> dict:
     """Add derived fields every backend can share."""
     if "stack" in win and "stack_index" not in win:
@@ -77,6 +94,7 @@ def matches(win: dict, query: str) -> bool:
     needle = query.lower()
     return (str(win.get("id", "")).lower() == needle
             or needle in str(win.get("title", "")).lower()
+            or needle in str(win.get("shown_title", "")).lower()
             or needle in str(win.get("app", "")).lower())
 
 
@@ -148,30 +166,86 @@ def modal_child(wins: list[dict], win: dict) -> dict | None:
     return None
 
 
-def click_context(wins: list[dict], x: int, y: int) -> str:
+def click_context(wins: list[dict], x: int, y: int, hit: dict | None = None) -> str:
     """Describe what a click at (x, y) lands on, from the state BEFORE it.
 
     Clicking a background window raises it, so asking afterwards names the
     window that came to the front, not the one that was hit.
+
+    hit is what the compositor picked at the point, when it can be asked: a
+    window dict, {"shell": name} for Shell chrome, or {} for nothing. Without
+    it the stacking order in wins decides.
     """
-    hit, under = topmost_at(wins, x, y)
     focused = next((w for w in wins if w.get("focused")), None)
-    if not under:
-        return " - landed on empty desktop, no window at that point"
     if hit is None:
-        names = ", ".join(f'"{short(w)}"' for w in under[:3])
-        return (f" - {len(under)} windows overlap that point ({names}); this "
-                "backend does not report stacking order, so which got the click is unknown")
+        hit, under = topmost_at(wins, x, y)
+        if not under:
+            return " - landed on empty desktop, no window at that point"
+        if hit is None:
+            names = ", ".join(f'"{short(w)}"' for w in under[:3])
+            return (f" - {len(under)} windows overlap that point ({names}); this "
+                    "backend does not report stacking order, so which got the click is unknown")
+    else:
+        if not hit:
+            return " - landed on empty desktop, no window at that point"
+        if hit.get("shell"):
+            return f" - landed on GNOME Shell ({hit['shell']}), not on a window"
+        listed = next((w for w in wins if str(w.get("id")) == str(hit.get("id"))), None)
+        if listed is None and hit.get("window_type") in _POPUP_TYPES:
+            parent = next((w for w in wins
+                           if str(w.get("id")) == str(hit.get("transient_for"))
+                           or (hit.get("pid") and w.get("pid") == hit.get("pid"))), None)
+            owner = f'"{short(parent)}" ' if parent else ""
+            return f' - on a menu/popup of {owner}({hit.get("app", "?")})'
+        hit = listed or hit
+        under = under_point(wins, x, y)
     desc = f' - on "{short(hit)}" ({hit.get("app", "?")})'
-    if len(under) > 1:
-        covered = ", ".join(f'"{short(w)}"' for w in under if w is not hit)[:120]
+    others = [w for w in under if str(w.get("id")) != str(hit.get("id"))]
+    if others:
+        covered = ", ".join(f'"{short(w)}"' for w in others)[:120]
         desc += f" (above {covered})"
     blocker = modal_child(wins, hit)
     if blocker is not None:
         desc += f'; BLOCKED by modal dialog "{short(blocker)}" - answer that first'
-    if focused is not None and focused is not hit:
+    if focused is not None and str(focused.get("id")) != str(hit.get("id")):
         desc += f'; keyboard focus is on "{short(focused)}"'
     return desc
+
+
+#: Mutter window types for menus, popovers, tooltips and combo lists: surfaces
+#: an application opens over its own window, that are not listed as windows.
+_POPUP_TYPES = (6, 9, 10, 11, 13, 15)
+
+
+def part_of(hit, target: dict) -> bool:
+    """Whether a picked surface is a popup (menu, popover) of target's app.
+
+    A click on an open menu of the target application is a click on that
+    application, not on something covering it. A dialog is not a popup: it
+    takes the click instead of the window under it.
+    """
+    if not isinstance(hit, dict) or not hit.get("id"):
+        return False
+    same_app = (hit.get("pid") and hit.get("pid") == target.get("pid")) or (
+        str(hit.get("transient_for")) == str(target.get("id")))
+    return bool(same_app) and hit.get("window_type") in _POPUP_TYPES
+
+
+def covered_text(target: dict | None, hit, wins: list[dict] | None,
+                 x: int, y: int) -> str:
+    """Why a click at (x, y) would not reach target, given what was picked."""
+    where = f"({x}, {y})"
+    name = label(target) if target else "the window"
+    if not hit:
+        return f"nothing is at {where}; {name} is not there"
+    if hit.get("shell"):
+        return (f"{name} is covered at {where} by GNOME Shell ({hit['shell']}) - "
+                "the overview, a panel menu or a notification")
+    full = next((w for w in wins or [] if str(w.get("id")) == str(hit.get("id"))), hit)
+    if target is not None and str(full.get("transient_for")) == str(target.get("id")):
+        return (f"{name} is covered at {where} by its own dialog {label(full)}; "
+                "answer that first")
+    return f"{name} is covered at {where} by {label(full)}"
 
 
 # ---------------------------------------------------------------------- guards
@@ -273,6 +347,9 @@ def state_text(before: list[dict] | None, after: list[dict] | None) -> str:
         lines.append("Focus: no window has keyboard focus")
     else:
         line = f"Focus: {label(focused)}"
+        if focused.get("title_stale"):
+            line += (f' [its header now reads "{focused["shown_title"][:80]}"'
+                     " - the window title above is stale]")
         if focused.get("unsaved"):
             line += " [unsaved changes]"
         if d.get("focus_changed"):

@@ -12,6 +12,7 @@ import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import Clutter from 'gi://Clutter';
+import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -85,12 +86,36 @@ const DBUS_INTERFACE = `
       <arg type="b" direction="in" name="include_cursor"/>
       <arg type="s" direction="out" name="path"/>
     </method>
+    <method name="WindowAt">
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="s" direction="out" name="hit_json"/>
+    </method>
+    <method name="ShowIndicator">
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="i" direction="in" name="max_ms"/>
+    </method>
+    <method name="HideIndicator">
+      <arg type="i" direction="in" name="delay_ms"/>
+    </method>
   </interface>
 </node>`;
+
+// GNOME 47+ accent colours (org.gnome.desktop.interface accent-color), so the
+// indicator matches the rest of the desktop. Blue is GNOME's default.
+const ACCENTS = {
+    blue: '53,132,228', teal: '33,144,164', green: '58,148,74',
+    yellow: '200,136,0', orange: '237,91,0', red: '230,45,66',
+    pink: '213,97,153', purple: '145,65,172', slate: '111,131,150',
+};
 
 export default class ClaudeComputerUseExtension extends Extension {
     enable() {
         this._waits = new Set();
+        this._indicator = null;
+        this._indicatorHide = 0;
+        this._indicatorFailsafe = 0;
         this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_INTERFACE, this);
         this._dbus.export(Gio.DBus.session, DBUS_PATH);
     }
@@ -101,6 +126,7 @@ export default class ClaudeComputerUseExtension extends Extension {
         for (const cancel of [...(this._waits ?? [])])
             cancel();
         this._waits = null;
+        this._destroyIndicator();
         this._dbus?.unexport();
         this._dbus = null;
     }
@@ -239,7 +265,13 @@ export default class ClaudeComputerUseExtension extends Extension {
 
     ActivateWindow(id) {
         const win = this._find(id);
-        const time = global.get_current_time();
+        // A D-Bus call has no input event behind it, so get_current_time()
+        // is 0 or stale here, and Mutter's focus-stealing prevention can then
+        // refuse to raise the window (it only marks it urgent). A fresh
+        // server timestamp is newer than the user's last input, so the raise
+        // goes through.
+        const time = global.display.get_current_time_roundtrip?.() ||
+            global.get_current_time();
         // Bring the window's workspace forward first, or activation on another
         // workspace silently does nothing.
         win.get_workspace()?.activate(time);
@@ -312,9 +344,13 @@ export default class ClaudeComputerUseExtension extends Extension {
         }
 
         const shooter = new Shell.Screenshot();
+        // This path reads the next presented frame, so the indicator is off
+        // screen for that frame.
+        const restore = this._hideForCapture();
         // Explicit callbacks rather than promises: the Shell promisifies these
         // methods itself, and a passed callback goes straight to the original.
         const done = (obj, res, finish) => {
+            restore();
             try {
                 obj[finish](res);
                 stream.close(null);
@@ -457,6 +493,7 @@ export default class ClaudeComputerUseExtension extends Extension {
             const rect = Mtk ? new Mtk.Rectangle({x, y, width: w, height: h})
                 : new Meta.Rectangle({x, y, width: w, height: h});
             let content;
+            const restore = this._hideForCapture();
             try {
                 // GNOME 49 added a colour-state argument.
                 content = stage.paint_to_content(
@@ -467,6 +504,8 @@ export default class ClaudeComputerUseExtension extends Extension {
                     throw e;
                 content = stage.paint_to_content(
                     rect, scale, Clutter.PaintFlag.NO_CURSORS);
+            } finally {
+                restore();
             }
             const texture = content.get_texture();
             const imageWidth = texture.get_width();
@@ -509,6 +548,175 @@ export default class ClaudeComputerUseExtension extends Extension {
             }
             fail(e);
         }
+    }
+
+    // What a click at (x, y) would reach right now, decided the way the
+    // compositor decides it: by picking the stage, not by comparing window
+    // rectangles against a stacking list. A window that has just been raised
+    // is on top in the stacking list before it is on top of the stage, and
+    // only the stage decides which client gets the button press.
+    //
+    // Returns {id, title, app, wm_class, pid, transient_for} for a window, or
+    // {shell: "<actor>"} when the point is over Shell chrome (the top bar, the
+    // overview, a notification), or null over empty stage.
+    WindowAt(x, y) {
+        const actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+        let node = actor;
+        while (node && !(node instanceof Meta.WindowActor))
+            node = node.get_parent();
+        if (node) {
+            const win = node.get_meta_window ? node.get_meta_window() : node.meta_window;
+            if (win) {
+                let parent = null;
+                try {
+                    parent = win.get_transient_for();
+                } catch (_e) {
+                    parent = null;
+                }
+                return JSON.stringify({
+                    id: String(win.get_id()),
+                    title: win.get_title() ?? '',
+                    app: win.get_wm_class() ?? '',
+                    wm_class: win.get_wm_class_instance() ?? '',
+                    pid: win.get_pid(),
+                    window_type: win.get_window_type(),
+                    transient_for: parent ? String(parent.get_id()) : null,
+                });
+            }
+        }
+        if (!actor || actor === global.stage)
+            return JSON.stringify(null);
+        const name = actor.get_name?.() || actor.constructor?.name || 'shell';
+        return JSON.stringify({shell: String(name)});
+    }
+
+    // ------------------------------------------------------------ indicator
+    //
+    // A thin border around the monitor the MCP server is driving, shown while
+    // it is using the real pointer and keyboard so the user knows to let go.
+    // It never takes input (reactive: false, so the stage pick passes through
+    // it), never animates (a pulsing border would count as activity for
+    // WaitStable), and is hidden for the instant of every capture so the
+    // agent never sees it.
+
+    _accent() {
+        try {
+            const settings = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
+            if (settings.settings_schema.has_key('accent-color'))
+                return ACCENTS[settings.get_string('accent-color')] ?? ACCENTS.blue;
+        } catch (_e) {
+            // Older GNOME: no accent colours.
+        }
+        return ACCENTS.blue;
+    }
+
+    _monitorFor(x, y) {
+        const display = global.display;
+        let index = -1;
+        if (x >= 0 && y >= 0) {
+            const rect = Mtk ? new Mtk.Rectangle({x, y, width: 1, height: 1})
+                : new Meta.Rectangle({x, y, width: 1, height: 1});
+            index = display.get_monitor_index_for_rect(rect);
+        }
+        if (index < 0)
+            index = display.focus_window ? display.focus_window.get_monitor() : -1;
+        if (index < 0)
+            index = Main.layoutManager.primaryIndex;
+        return Main.layoutManager.monitors[index] ?? Main.layoutManager.primaryMonitor;
+    }
+
+    _buildIndicator() {
+        const rgb = this._accent();
+        const frame = new St.Widget({
+            name: 'claude-computer-use-indicator',
+            reactive: false,
+            can_focus: false,
+            track_hover: false,
+            style: `border: 4px solid rgba(${rgb},0.95);` +
+                `box-shadow: inset 0 0 14px 2px rgba(${rgb},0.55);`,
+        });
+        const badge = new St.Label({
+            text: 'Claude is using the mouse and keyboard',
+            reactive: false,
+            style: `background-color: rgba(${rgb},0.95); color: white;` +
+                'font-size: 10pt; font-weight: bold; padding: 3px 12px;' +
+                'border-radius: 0 0 9px 9px;',
+        });
+        frame.add_child(badge);
+        frame.connect('notify::width', () => {
+            badge.set_position(Math.round((frame.width - badge.width) / 2), 0);
+        });
+        badge.connect('notify::width', () => {
+            badge.set_position(Math.round((frame.width - badge.width) / 2), 0);
+        });
+        Main.layoutManager.uiGroup.add_child(frame);
+        return frame;
+    }
+
+    _clearIndicatorTimer(name) {
+        if (this[name]) {
+            GLib.source_remove(this[name]);
+            this[name] = 0;
+        }
+    }
+
+    _destroyIndicator() {
+        this._clearIndicatorTimer('_indicatorHide');
+        this._clearIndicatorTimer('_indicatorFailsafe');
+        this._indicator?.destroy();
+        this._indicator = null;
+    }
+
+    ShowIndicator(x, y, maxMs) {
+        this._clearIndicatorTimer('_indicatorHide');
+        if (!this._indicator)
+            this._indicator = this._buildIndicator();
+        const mon = this._monitorFor(x, y);
+        const ind = this._indicator;
+        ind.set_position(mon.x, mon.y);
+        ind.set_size(mon.width, mon.height);
+        // Keep it above anything raised into uiGroup since it was added.
+        Main.layoutManager.uiGroup.set_child_above_sibling(ind, null);
+        ind.show();
+        // A server that dies mid-action must not leave the border up forever.
+        this._clearIndicatorTimer('_indicatorFailsafe');
+        this._indicatorFailsafe = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
+            Math.max(500, Math.min(maxMs > 0 ? maxMs : 10000, 120000)), () => {
+                this._indicatorFailsafe = 0;
+                this._destroyIndicator();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    HideIndicator(delayMs) {
+        this._clearIndicatorTimer('_indicatorHide');
+        if (!this._indicator)
+            return;
+        if (delayMs <= 0) {
+            this._destroyIndicator();
+            return;
+        }
+        // Delayed, so back-to-back steps and calls do not make it flicker;
+        // a ShowIndicator in the meantime cancels this.
+        this._indicatorHide = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
+            this._indicatorHide = 0;
+            this._destroyIndicator();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // Hide the indicator for a capture. Returns the function that puts it
+    // back. Painting offscreen happens synchronously, so for that path the
+    // indicator is never off screen for even one frame.
+    _hideForCapture() {
+        const ind = this._indicator;
+        if (!ind || !ind.visible)
+            return () => {};
+        ind.hide();
+        return () => {
+            if (this._indicator === ind)
+                ind.show();
+        };
     }
 
     GetMonitors() {

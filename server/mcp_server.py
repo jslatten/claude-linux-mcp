@@ -60,6 +60,8 @@ class MCPServer:
         self.instructions = instructions
         self.tools: dict[str, Tool] = {}
         self._protocol = DEFAULT_PROTOCOL
+        #: Called after every tool call, whether it succeeded or not.
+        self.after_call: Callable[[], None] | None = None
 
     # ------------------------------------------------------------ registration
 
@@ -86,7 +88,7 @@ class MCPServer:
         if isinstance(result, list):
             return {"content": result}
         if isinstance(result, dict):
-            return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}]}
+            return {"content": [{"type": "text", "text": dumps(result)}]}
         if result is None:
             return {"content": [{"type": "text", "text": "ok"}]}
         return {"content": [{"type": "text", "text": str(result)}]}
@@ -123,34 +125,50 @@ class MCPServer:
             if not isinstance(args, dict):
                 raise JsonRpcError(INVALID_PARAMS, "arguments must be an object")
             try:
-                return self._normalize(tool.handler(**args))
-            except ToolError as exc:
-                return {
-                    "content": [{"type": "text", "text": str(exc)}],
-                    "isError": True,
-                }
-            except TypeError as exc:
-                # Most commonly a bad/missing argument from the model.
-                return {
-                    "content": [
-                        {"type": "text", "text": f"Invalid arguments for {tool_name}: {exc}"}
-                    ],
-                    "isError": True,
-                }
-            except Exception as exc:  # noqa: BLE001
-                log(f"tool {tool_name} failed:\n{traceback.format_exc()}")
-                return {
-                    "content": [
-                        {"type": "text", "text": f"{type(exc).__name__}: {exc}"}
-                    ],
-                    "isError": True,
-                }
+                return self._call(tool_name, tool, args)
+            finally:
+                if self.after_call is not None:
+                    try:
+                        self.after_call()
+                    except Exception:  # noqa: BLE001 - never fails a call
+                        log(f"after_call hook failed:\n{traceback.format_exc()}")
 
         raise JsonRpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
+
+    def _call(self, tool_name: str, tool: "Tool", args: dict) -> dict[str, Any]:
+        try:
+            return self._normalize(tool.handler(**args))
+        except ToolError as exc:
+            return {
+                "content": [{"type": "text", "text": str(exc)}],
+                "isError": True,
+            }
+        except TypeError as exc:
+            # Most commonly a bad/missing argument from the model.
+            return {
+                "content": [
+                    {"type": "text", "text": f"Invalid arguments for {tool_name}: {exc}"}
+                ],
+                "isError": True,
+            }
+        except Exception as exc:  # noqa: BLE001
+            log(f"tool {tool_name} failed:\n{traceback.format_exc()}")
+            return {
+                "content": [
+                    {"type": "text", "text": f"{type(exc).__name__}: {exc}"}
+                ],
+                "isError": True,
+            }
 
     # -------------------------------------------------------------- main loop
 
     def run(self) -> None:
+        # Results carry window titles and document text in any language;
+        # they go out as UTF-8 rather than \uXXXX escapes.
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
         stdin = sys.stdin
         for line in stdin:
             line = line.strip()
@@ -197,8 +215,14 @@ class MCPServer:
 
     @staticmethod
     def _send(payload: dict[str, Any]) -> None:
-        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
         sys.stdout.flush()
+
+
+def dumps(value: Any) -> str:
+    """JSON for a tool result: raw UTF-8 and no padding, since every byte of
+    it is read by the model."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 class JsonRpcError(Exception):

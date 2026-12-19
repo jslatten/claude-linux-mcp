@@ -297,6 +297,10 @@ python3 scripts/test-gnome-messaging.py
 | `wait` | Pause for a fixed time |
 | `wait_for` | Wait on the machine until the screen settles or changes, or a window appears, disappears, or gains focus |
 | `batch` | Run several actions in one call, with one screenshot at the end |
+| `list_elements` | A window's controls from its accessibility tree, one line each |
+| `click_element` | Press a control by name, in the background where it has an accessibility action |
+| `type_element` | Put text into a field or editor without the keyboard (background) |
+| `read_element_text` | Read a field, editor or label without a screenshot |
 
 ### Fewer round trips
 
@@ -309,20 +313,35 @@ on the desktop. The server tries to make each call carry as much as it can:
   `monitor` (default), `window` (just the window acted on), `desktop`, or
   `none`; `none` plus the state report is the cheapest way to verify.
 - **Clicks cannot silently land on the wrong window.** `list_windows` reports a
-  real `stack_index` (front first), click results name the window that was
-  actually under the pointer (and what covers it), and every
+  real `stack_index` (front first). With the v5 helper the compositor is asked
+  which window a click at the point reaches (`WindowAt`, a stage pick - the
+  same decision that routes the button press), right after raising and again
+  just before the click; the stacking list is only the fallback. Click results
+  name the window that was actually under the pointer (and what it covers),
+  warn if focus then went somewhere else, and every
   click/move/drag/scroll/type/keys takes `window` (raise it first, refuse if it
   still is not on top) or `expect_window` (refuse unless it already is). A
   modal dialog over the target is called out. Refusals say nothing was clicked.
 - **`batch`** runs a list of steps (`click`, `move`, `drag`, `scroll`, `type`,
   `keys`, `wait`, `wait_for`, `focus_window`, `click_element`, `assert`,
-  `if_window`) and stops at the first failure, reporting per-step time.
-  `assert {focused | window_exists | window_gone}` fails fast; `if_window
-  {value, condition, then, else}` branches on a window being there.
+  `if_window`, `type_element`, `read_element_text`) and stops at the first
+  failure, reporting per-step time. `assert {focused | window_exists |
+  window_gone | dialog}` fails fast; `if_window {value, condition, then,
+  else}` branches on a window being there.
 - **`list_elements` / `click_element`** use the accessibility tree (AT-SPI) to
-  list controls with role, name, state and desktop-coordinate bounds, and to
-  activate one by name. Needs `python3-gi` and the AT-SPI bus; unsupported
-  apps fall back to coordinates.
+  list controls (one compact line each: `12 button "3" 3180,958 64x44`, with
+  GTK's duplicate entries merged; `verbose` for JSON) and to activate one by
+  name. Needs `python3-gi` and the AT-SPI bus; unsupported apps fall back to
+  coordinates.
+- **Dialogs inside windows are reported.** libadwaita draws "Save Changes?"
+  inside the parent window, where the window list cannot see it; after each
+  action the focused window's accessibility tree is checked and a result says
+  `New dialog in <window>: "Save Changes?" - buttons: Cancel, Discard, Save`.
+  The same look catches stale titles (GNOME Text Editor keeps a discarded
+  draft's title; the header shows what is really there).
+- **Short outputs.** `get_desktop_info` and `list_windows` return the fields
+  that matter (about 70 and 200 tokens on one monitor); `verbose: true`
+  returns everything. JSON is sent as raw UTF-8.
 - **`wait_for screen_stable`** waits for a quiet period (`quiet_ms`, 150-2000,
   default 300), optionally scoped to a `window` or `region`. With the v4 helper
   it listens to the compositor's repaint signals instead of comparing
@@ -334,6 +353,30 @@ on the desktop. The server tries to make each call carry as much as it can:
   `check_unsaved` looks inside the window for the editor's modified marker).
 - Every screenshot reports how long capture and encoding took.
 
+### Working without the user's mouse and keyboard
+
+The agent can operate background windows while the user keeps working:
+
+- `click_element` presses a control through its accessibility action without
+  raising the window or touching focus; only `method: "mouse"` (or a control
+  with no action) uses the real pointer.
+- `type_element` inserts, appends or replaces text through AT-SPI
+  EditableText - no keyboard focus needed - and fails with a clear message
+  (rather than silently using the keyboard) when an element does not support
+  it. `read_element_text` reads it back.
+- Every result ends with `Input: ...`: `action (background)`,
+  `editable-text (background)`, `pointer` or `keyboard`.
+
+When the real pointer or keyboard is used, the v5 helper shows a thin accent
+border around that monitor, with a small "Claude is using the mouse and
+keyboard" tab, about 120 ms before the first event and until about 300 ms
+after the last (no flicker between steps or back-to-back calls; it takes
+itself down after 10 s if the server goes away). It never takes input and is
+hidden for every capture, so it never appears in screenshots. Within a batch,
+the pointer is compared with where the server last left it before each
+pointer step; if the user has moved it, the batch stops with
+`step N: the user moved the pointer (expected x,y, found x,y)`.
+
 ### Faster capture on GNOME
 
 Version 4 of the helper extension shrinks the capture on the GPU inside the
@@ -343,8 +386,8 @@ screenshot went from ~890 ms to ~65 ms and a monitor from ~360-650 ms to
 80-100 ms. Used only when no monitor is fractionally scaled; otherwise (or on
 an older helper) the previous path runs unchanged. Reinstall with
 `scripts/install-gnome-extension.sh` and log out and back in to pick it up.
-`get_desktop_info` reports `helper_methods`, `helper_up_to_date`, and
-`scaled_capture`.
+`get_desktop_info` reports `helper_up_to_date` (and, with `verbose`,
+`helper_methods` and `scaled_capture`).
 
 ### Tests and benchmarks
 
