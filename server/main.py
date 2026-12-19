@@ -21,6 +21,7 @@ import session_env  # noqa: E402
 # the backend imports because their detection results are cached on first use.
 _ENV_REPORT = session_env.bootstrap()
 
+import devices  # noqa: E402
 import geometry  # noqa: E402
 import platform_detect  # noqa: E402
 import provision  # noqa: E402
@@ -28,9 +29,9 @@ import stability  # noqa: E402
 import windowstate  # noqa: E402
 from backends import gnome_helper, apps, atspi, clipboard, input as input_backend, notify, screenshot, windows  # noqa: E402
 from backends import keymap  # noqa: E402
-from mcp_server import MCPServer, ToolError, log  # noqa: E402
+from mcp_server import MCPServer, ToolError, dumps, log  # noqa: E402
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 
 # ------------------------------------------------------------------- settings
 
@@ -94,6 +95,13 @@ re-checking while something loads. Guard batches with the 'window' or \
 covered or has lost focus stops the batch instead of receiving the clicks and \
 keystrokes. Set screenshot_after to 'none' on steps whose result you do not \
 need to see, or 'window' for just the focused window. \
+Where you can, use the accessibility tools, which work on background windows \
+without touching the user's mouse or keyboard: click_element presses a \
+control by name, type_element puts text into a field or editor, and \
+read_element_text reads it back. Every result names the input method it used; \
+'pointer' or 'keyboard' means the user's own devices were driven (a border is \
+shown on their screen meanwhile), and a batch stops if the user moves the \
+mouse while it runs. \
 Coordinates are in desktop pixels with \
 (0,0) at the top-left of the full multi-monitor desktop; screenshots are \
 downscaled for transmission but the coordinates you pass are always in the \
@@ -107,6 +115,8 @@ them with it.
 """
 
 server = MCPServer("linux-computer-use", VERSION, INSTRUCTIONS)
+#: However a call ends, the "Claude is using your mouse" border goes away.
+server.after_call = devices.release
 
 #: Added to every action tool's schema. Returning the screenshot from the
 #: action itself saves the model a full round trip per step, which is where
@@ -386,8 +396,7 @@ def tool_click(x: int, y: int, button: str = "left", count: int = 1,
     act = Action(window, expect_window, point=(int(x), int(y)))
     #: What the click lands on is read from before it: clicking a background
     #: window raises it, so afterwards the topmost window is a different one.
-    landed = windowstate.click_context(act.wins, int(x), int(y)) if act.wins else ""
-    input_backend.click(int(x), int(y), button=button, count=int(count))
+    landed = _click(act, (int(x), int(y)), button, int(count))
     time.sleep(ACTION_PAUSE)
     label = {1: "Clicked", 2: "Double-clicked", 3: "Triple-clicked"}.get(count, "Clicked")
     return _with_shot(f"{label} {button} button at ({x}, {y}){landed}",
@@ -414,7 +423,9 @@ def tool_move_mouse(x: int, y: int, screenshot_after: str = "monitor",
                     expect_window: str | None = None):
     _require_input()
     act = Action(window, expect_window, point=(int(x), int(y)))
+    devices.engage(devices.POINTER, (int(x), int(y)))
     input_backend.move(int(x), int(y))
+    devices.placed((int(x), int(y)))
     time.sleep(ACTION_PAUSE)
     return _with_shot(f"Moved pointer to ({x}, {y})", screenshot_after,
                       (int(x), int(y)), settle_ms, act)
@@ -446,7 +457,10 @@ def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "lef
               window: str | None = None, expect_window: str | None = None):
     _require_input()
     act = Action(window, expect_window, point=(int(from_x), int(from_y)))
+    _confirm_point(act, (int(from_x), int(from_y)))
+    devices.engage(devices.POINTER, (int(from_x), int(from_y)))
     input_backend.drag(int(from_x), int(from_y), int(to_x), int(to_y), button=button)
+    devices.placed((int(to_x), int(to_y)))
     time.sleep(ACTION_PAUSE)
     return _with_shot(f"Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y})",
                       screenshot_after, (int(to_x), int(to_y)), settle_ms, act)
@@ -483,11 +497,13 @@ def tool_scroll(direction: str = "down", amount: int = 3,
     _require_input()
     point = (int(x), int(y)) if x is not None and y is not None else None
     act = Action(window, expect_window, point=point)
+    devices.engage(devices.POINTER, point)
     input_backend.scroll(
         int(x) if x is not None else None,
         int(y) if y is not None else None,
         direction=direction, amount=int(amount),
     )
+    devices.placed(point)
     time.sleep(ACTION_PAUSE)
     return _with_shot(f"Scrolled {direction} by {amount}", screenshot_after,
                       point, settle_ms, act)
@@ -520,6 +536,7 @@ def tool_type_text(text: str, delay_ms: int = 12, screenshot_after: str = "monit
                    expect_window: str | None = None):
     _require_input()
     act = Action(window, expect_window, typed=True)
+    devices.engage(devices.KEYBOARD)
     note = input_backend.type_text(text, delay=int(delay_ms) / 1000.0)
     time.sleep(ACTION_PAUSE)
     return _with_shot(f"Typed {len(text)} characters ({note})",
@@ -560,6 +577,7 @@ def tool_press_keys(keys: str, hold_seconds: float | None = None,
                     window: str | None = None, expect_window: str | None = None):
     _require_input()
     act = Action(window, expect_window, typed=True)
+    devices.engage(devices.KEYBOARD)
     try:
         if hold_seconds:
             input_backend.hold_keys(keys, float(hold_seconds))
@@ -569,6 +587,10 @@ def tool_press_keys(keys: str, hold_seconds: float | None = None,
         raise ToolError(str(exc)) from exc
     time.sleep(ACTION_PAUSE)
     return _with_shot(f"Pressed {keys}", screenshot_after, None, settle_ms, act)
+
+
+#: Methods of the current GNOME helper extension (version 5).
+HELPER_METHODS = ("WaitStable", "ScreenshotScaled", "WindowAt", "ShowIndicator")
 
 
 @server.tool(
@@ -584,17 +606,23 @@ def tool_press_keys(keys: str, hold_seconds: float | None = None,
                 "description": "Re-detect geometry instead of using the cached value.",
                 "default": False,
             },
+            "verbose": {
+                "type": "boolean", "default": False,
+                "description": "Also list available tools, recovered session "
+                               "environment, helper methods and settings.",
+            },
         },
     },
     annotations={"readOnlyHint": True, "title": "Desktop info"},
 )
-def tool_desktop_info(refresh: bool = False):
+def tool_desktop_info(refresh: bool = False, verbose: bool = False):
     if refresh:
         geometry.invalidate()
         session_env.bootstrap(force=True)
         platform_detect.invalidate()
         windows.invalidate()
         screenshot.invalidate()
+        gnome_helper.reset()
 
     info = platform_detect.summary()
     info["session_env"] = session_env.summary()
@@ -616,13 +644,14 @@ def tool_desktop_info(refresh: bool = False):
         feats = []
     info["helper_methods"] = feats
     info["helper_up_to_date"] = all(
-        m in feats for m in ("WaitStable", "ScreenshotScaled")) if feats else None
+        m in feats for m in HELPER_METHODS) if feats else None
     if feats and not info["helper_up_to_date"]:
         info["helper_note"] = ("The installed GNOME helper extension is older than "
                                "this server: run scripts/install-gnome-extension.sh "
-                               "and log out and in again for real stacking order "
-                               "of dialogs, compositor-based wait_for and fast "
-                               "screenshots. Everything works without it, slower.")
+                               "and log out and in again for compositor-checked "
+                               "clicks, the on-screen indicator, compositor-based "
+                               "wait_for and fast screenshots. Everything else "
+                               "works without it.")
     info["scaled_capture"] = screenshot.scaled_available(
         (desk.width, desk.height)) if "desk" in locals() else False
     info["accessibility"] = (True if atspi.available()
@@ -634,7 +663,34 @@ def tool_desktop_info(refresh: bool = False):
         "allow_app_launch": ALLOW_APP_LAUNCH,
         "max_image_dimension": MAX_IMAGE_DIM,
     }
-    return info
+    return info if verbose else _compact_info(info)
+
+
+def _compact_info(info: dict) -> dict:
+    """What an agent needs to start: about a quarter of the verbose report."""
+    geo = info.get("desktop_geometry", {})
+    out = {k: info[k] for k in ("session_type", "desktop", "gnome_shell_version")
+           if info.get(k)}
+    if "monitors" in geo:
+        out["size"] = f'{geo["width"]}x{geo["height"]}'
+        out["monitors"] = [
+            f'{m["name"]} {m["width"]}x{m["height"]}+{m["x"]}+{m["y"]}'
+            + (" primary" if m.get("primary") else "")
+            + (f' scale {m["scale"]:g}' if m.get("scale", 1) != 1 else "")
+            for m in geo["monitors"]]
+    else:
+        out["desktop_geometry"] = geo
+    capture = info.get("capture_backends") or []
+    out["backends"] = {
+        "input": info.get("input_backend"),
+        "windows": info.get("window_backend"),
+        "capture": "gnome-helper (scaled)" if info.get("scaled_capture")
+                   else (capture[0] if capture else None),
+    }
+    for key in ("helper_up_to_date", "helper_note", "accessibility"):
+        if key in info and info[key] is not None:
+            out[key] = info[key]
+    return out
 
 
 @server.tool(
@@ -739,7 +795,13 @@ def tool_setup(apply: bool = False, allow_root: bool = True):
                 "description": "Also look inside each listed window for a "
                                "'modified' marker and set unsaved=true on those "
                                "that have unsaved changes (slower; use it to "
-                               "avoid typing into a real document by accident).",
+                               "avoid typing into a real document by accident). "
+                               "The focused window is always checked.",
+            },
+            "verbose": {
+                "type": "boolean", "default": False,
+                "description": "Return every field (pid, wm_class, workspace, "
+                               "window_type, false flags) instead of the short form.",
             },
         },
     },
@@ -747,7 +809,7 @@ def tool_setup(apply: bool = False, allow_root: bool = True):
 )
 @_needs("window_management")
 def tool_list_windows(query: str | None = None, limit: int = 20,
-                      check_unsaved: bool = False):
+                      check_unsaved: bool = False, verbose: bool = False):
     try:
         found = windows.list_windows()
     except windows.WindowError as exc:
@@ -767,11 +829,12 @@ def tool_list_windows(query: str | None = None, limit: int = 20,
         ]
     matched = len(found)
     found = found[:max(1, int(limit))]
-    if check_unsaved:
-        for win in found:
-            _probe_unsaved(win)
+    for win in found:
+        if check_unsaved or win.get("focused"):
+            _inspect(win)
 
-    result = {"windows": found, "count": len(found)}
+    result = {"windows": found if verbose else [_compact_window(w) for w in found],
+              "count": len(found)}
     #: Only mention the wider totals when they differ, so the common case
     #: does not pay for numbers that add nothing.
     if matched != total:
@@ -783,6 +846,30 @@ def tool_list_windows(query: str | None = None, limit: int = 20,
         result["note"] = ("This desktop does not report stacking order, so "
                           "which window is on top is unknown.")
     return result
+
+
+#: Kept in the short form of list_windows; true flags are kept as well.
+_WINDOW_FIELDS = ("id", "title", "shown_title", "app", "x", "y", "width", "height",
+                  "stack_index")
+_WINDOW_FLAGS = ("focused", "minimized", "maximized", "fullscreen", "unsaved",
+                 "title_stale")
+
+
+def _compact_window(win: dict) -> dict:
+    """A window without the fields that rarely matter: about half the tokens."""
+    out = {k: win[k] for k in _WINDOW_FIELDS if win.get(k) not in (None, "")}
+    for flag in _WINDOW_FLAGS:
+        if win.get(flag):
+            out[flag] = True
+    if windowstate.is_dialog(win):
+        out["dialog"] = True
+    if win.get("transient_for") is not None:
+        out["transient_for"] = win["transient_for"]
+    if win.get("on_active_workspace") is False:
+        out["other_workspace"] = True
+    if win.get("dialogs"):
+        out["dialogs"] = [_dialog_text(d) for d in win["dialogs"]]
+    return out
 
 
 def _activate_and_verify(query: str) -> str:
@@ -1065,13 +1152,16 @@ def tool_launch_application(application: str | None = None, uri: str | None = No
             except windows.WindowError:
                 pass
     if mine is not None:
-        _probe_unsaved(mine)
+        _inspect(mine)
         kind = _document_kind(mine)
         if new_document and kind != "new":
             if not ALLOW_INPUT:
                 lines.append("new_document was skipped: input control is disabled.")
             else:
+                devices.begin_call()
+                devices.engage(devices.KEYBOARD)
                 input_backend.press_sequence("ctrl+n")
+                devices.release()
                 wins = _wait_for_launch(wins, app, 2.0) or wins
                 focus = windowstate.focused_of(wins)
                 mine = focus if focus is not None and _same_app(focus, app) else mine
@@ -1178,6 +1268,76 @@ def _monitor_at(x: int, y: int):
 
 
 # ---------------------------------------------------------------- guards
+#
+# Which window a click reaches is decided by the compositor picking its stage
+# at that point. The stacking list agrees with that most of the time, but not
+# always: a window that was just raised can be first in the list a moment
+# before it is on top of the stage, and a raise the compositor refused (focus
+# stealing prevention) can still leave the list looking right. So where the
+# GNOME helper can pick, the pick is what a guard checks and what a result
+# names, and the list is the fallback.
+
+#: _window_at's answer when this desktop cannot pick.
+NO_PICK = object()
+
+
+def _window_at(x: int, y: int):
+    """The window (or Shell chrome) a click at (x, y) reaches right now.
+
+    Returns a window dict, {"shell": name}, None for empty stage, or NO_PICK
+    when the compositor cannot be asked.
+    """
+    try:
+        if not (platform_detect.gnome_helper_available()
+                and gnome_helper.supports("WindowAt")):
+            return NO_PICK
+        return gnome_helper.call_json("WindowAt", "(ii)", (int(x), int(y)), timeout=2.0)
+    except Exception:  # noqa: BLE001 - fall back to the stacking list
+        return NO_PICK
+
+
+def _check_pick(target: dict, wins: list[dict] | None, point) -> None:
+    """Raise GuardError unless the compositor puts target at point."""
+    hit = _window_at(*point)
+    if hit is NO_PICK:
+        return
+    if isinstance(hit, dict) and str(hit.get("id")) == str(target["id"]):
+        return
+    if windowstate.part_of(hit, target):
+        return
+    raise windowstate.GuardError(windowstate.covered_text(target, hit, wins, *point))
+
+
+def _confirm_point(act: "Action", point) -> None:
+    """Last check before a pointer event aimed at a guarded window.
+
+    Runs immediately before the event, after everything else, so nothing
+    can come between it and the click.
+    """
+    if act.target is None or point is None:
+        return
+    try:
+        _check_pick(act.target, act.wins, point)
+    except windowstate.GuardError as exc:
+        raise ToolError(f"Refused - nothing was clicked. {exc}") from exc
+
+
+def _click(act: "Action", point: tuple[int, int], button: str, count: int) -> str:
+    """Click at point and describe what it landed on, as seen just before."""
+    _confirm_point(act, point)
+    devices.check_pointer()
+    devices.engage(devices.POINTER, point)
+    hit = _window_at(*point)
+    if hit is NO_PICK:
+        landed = windowstate.click_context(act.wins, *point) if act.wins else ""
+        top, _under = windowstate.topmost_at(act.wins, *point) if act.wins else (None, [])
+        act.claimed = top
+    else:
+        landed = windowstate.click_context(act.wins or [], *point, hit=hit or {})
+        act.claimed = hit if isinstance(hit, dict) and hit.get("id") else None
+    input_backend.click(point[0], point[1], button=button, count=count)
+    devices.placed(point)
+    return landed
 
 
 def _guard_window(wins: list[dict], query: str, point):
@@ -1190,6 +1350,7 @@ def _guard_window(wins: list[dict], query: str, point):
             raise windowstate.GuardError(f"{windowstate.label(target)} is gone.")
         if point is not None:
             windowstate.check_pointer(current, found, *point)
+            _check_pick(found, current, point)
         else:
             windowstate.check_focus(current, found)
         return found
@@ -1226,6 +1387,13 @@ def _guard_expect(wins: list[dict], expected: str, point) -> dict:
     """Prove the window at the point (or with focus) is the expected one."""
     if point is not None:
         hit, under = windowstate.topmost_at(wins, *point)
+        picked = _window_at(*point)
+        if picked is not NO_PICK:
+            if not (isinstance(picked, dict) and picked.get("id")):
+                raise windowstate.GuardError(
+                    f"expected a window matching {expected!r} at {point}, but "
+                    + windowstate.covered_text(None, picked, wins, *point))
+            hit = next((w for w in wins if str(w["id"]) == str(picked["id"])), picked)
         if hit is None:
             raise windowstate.GuardError(
                 f"expected a window matching {expected!r} at {point}, but "
@@ -1277,6 +1445,10 @@ class Action:
 
     def __init__(self, window: str | None = None, expect_window: str | None = None,
                  point: tuple[int, int] | None = None, typed: bool = False):
+        devices.begin_call()
+        #: The window the result says a click reached, to check afterwards
+        #: that focus did not go somewhere else instead.
+        self.claimed: dict | None = None
         self.before = _snapshot()
         #: Whether this action puts text into something, which is when "did I
         #: just modify a real document?" is worth a look.
@@ -1284,21 +1456,94 @@ class Action:
         self.wins, self.target = _guard(self.before, window, expect_window, point)
 
 
-def _probe_unsaved(win: dict | None) -> None:
-    """Mark win as having unsaved changes if its header says so.
+#: How long the look inside the focused window after an action may take.
+INSPECT_BUDGET = 0.15
 
-    The window title often does not (GNOME Text Editor keeps its modified
-    marker out of it), so the accessibility tree is asked. Best effort and
-    time-boxed: this runs after typing, and finding nothing is a normal result.
+#: Dialogs named in the previous result, as (window id, title), so a dialog
+#: that is still open is not announced as new on every call.
+_last_dialogs: set = set()
+
+
+def _inspect(win: dict | None, budget: float = INSPECT_BUDGET) -> list[dict]:
+    """Add to win what only its accessibility tree shows; return its dialogs.
+
+    Sets 'unsaved' (a modified marker in the header - GNOME Text Editor keeps
+    it out of the title), 'shown_title' (the header's title, when the window
+    title the application reports is stale) and 'dialogs' (dialogs drawn
+    inside the window, which the window list cannot see). Best effort and
+    time-boxed: this runs after every action, and finding nothing is normal.
     """
-    if win is None or win.get("unsaved") or not atspi.available():
-        return
+    if win is None or not atspi.available():
+        return []
     try:
         frame, _note = atspi.find_frame(win.get("pid"), str(win.get("title", "")))
-        if frame is not None and atspi.unsaved_marker(frame):
-            win["unsaved"] = True
+        if frame is None:
+            return []
+        found = atspi.inspect_window(frame, budget)
     except Exception:  # noqa: BLE001 - a hint must never break an action
-        pass
+        return []
+    if found["unsaved"]:
+        win["unsaved"] = True
+    shown = found.get("header_title")
+    title = str(win.get("title", ""))
+    if shown and _norm(shown) and _norm(shown) != _norm(title):
+        if windowstate.stale_title(title, shown):
+            win["shown_title"] = shown
+            win["title_stale"] = True
+        elif _norm(shown) not in _norm(title):
+            win["shown_title"] = shown
+    if found["dialogs"]:
+        win["dialogs"] = found["dialogs"]
+    return found["dialogs"]
+
+
+def _dialog_text(dialog: dict) -> str:
+    text = f'"{dialog.get("title") or "(untitled)"}"'
+    if dialog.get("message"):
+        text += f' ({dialog["message"]})'
+    if dialog.get("buttons"):
+        text += " - buttons: " + ", ".join(dialog["buttons"])
+    return text
+
+
+def _dialog_lines(win: dict | None, dialogs: list[dict]) -> list[str]:
+    """'New dialog in ...' lines, and remember them for the next call."""
+    global _last_dialogs
+    current = set()
+    lines = []
+    for dialog in dialogs:
+        key = (str(win["id"]) if win else "", dialog.get("title", ""))
+        current.add(key)
+        if dialog.get("whole_window"):
+            lines.append(f"Dialog {_dialog_text(dialog)}")
+            continue
+        where = windowstate.label(win) if win else "the focused window"
+        prefix = "Dialog still open" if key in _last_dialogs else "New dialog"
+        lines.append(f"{prefix} in {where}: {_dialog_text(dialog)}")
+    _last_dialogs = current
+    return lines
+
+
+def _claim_note(act: "Action", after: list[dict] | None) -> str:
+    """Warn when focus went to a window other than the one a click named.
+
+    A click on a window focuses it, so focus moving anywhere else means the
+    click reached something other than what the result said.
+    """
+    claimed = act.claimed
+    if not claimed or after is None:
+        return ""
+    focus = windowstate.focused_of(after)
+    before = windowstate.focused_of(act.before)
+    if focus is None or str(focus["id"]) == str(claimed.get("id")):
+        return ""
+    if before is not None and str(before["id"]) == str(focus["id"]):
+        return ""
+    if str(focus.get("transient_for")) == str(claimed.get("id")) or (
+            claimed.get("pid") and focus.get("pid") == claimed.get("pid")):
+        return ""
+    return (f"WARNING: keyboard focus went to {windowstate.label(focus)}, not to "
+            f"the window named above - the click may have reached it instead.")
 
 
 # --------------------------------------------------------------- capture
@@ -1345,6 +1590,8 @@ def _with_shot(text: str, scope: str = "monitor",
     A failed capture must not turn a successful action into a failed tool
     call - the model would retry an action that already happened.
     """
+    #: Input is over; the indicator can start to go while the UI settles.
+    devices.release()
     if point is not None:
         _last_point[0] = point
     if settle_ms is None:
@@ -1355,10 +1602,27 @@ def _with_shot(text: str, scope: str = "monitor",
         time.sleep(delay / 1000.0)
 
     after = _snapshot() if act is not None and act.before is not None else None
-    if act is not None and act.typed:
-        _probe_unsaved(windowstate.focused_of(after))
     if act is not None:
-        report = windowstate.state_text(act.before, after)
+        focus = windowstate.focused_of(after)
+        dialogs = _inspect(focus)
+        #: A dialog that was open before this input and still shows is often
+        #: just animating closed (libadwaita fades it out); look again briefly
+        #: rather than report an answered dialog as still waiting.
+        deadline = time.monotonic() + 0.4
+        while (devices.used() and focus is not None and time.monotonic() < deadline
+               and any((str(focus["id"]), d.get("title", "")) in _last_dialogs
+                       for d in dialogs)):
+            time.sleep(0.1)
+            after = _snapshot() or after
+            focus = windowstate.focused_of(after)
+            dialogs = _inspect(focus)
+        lines = [windowstate.state_text(act.before, after)]
+        lines += _dialog_lines(focus, dialogs)
+        lines.append(_claim_note(act, after))
+        used = devices.used()
+        if used:
+            lines.append("Input: " + ", ".join(used))
+        report = "\n".join(line for line in lines if line)
         if report:
             text = f"{text}\n{report}"
     if scope == "none":
@@ -1559,11 +1823,47 @@ def _norm(text: str) -> str:
     return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
-def _window_elements(query: str, retried: bool = False):
+def _window_elements(query: str):
     """Resolve a window and read its interactive elements.
 
     Returns (window, frame, elements, info, notes).
     """
+    win, frame, notes = _window_frame(query)
+    try:
+        elements, info = atspi.collect(
+            frame, (int(win["x"]), int(win["y"])),
+            (int(win["width"]), int(win["height"])))
+    except atspi.AtspiError as exc:
+        raise ToolError(str(exc)) from exc
+    if info.get("offset_warning"):
+        notes.append(info["offset_warning"])
+    if info.get("truncated"):
+        notes.append("The tree was too large to read completely; results are partial.")
+    return win, frame, _dedupe(elements), info, notes
+
+
+def _dedupe(elements: list[dict]) -> list[dict]:
+    """Drop the second of two elements with the same name and bounds.
+
+    GTK publishes some controls twice - a toggle button and the button inside
+    it, both named "Basic" over the same pixels - and listing both doubles the
+    output and makes every name lookup ambiguous. The one that can be pressed
+    is kept.
+    """
+    kept: dict[tuple, int] = {}
+    out: list[dict] = []
+    for el in elements:
+        key = (el["name"], el["x"], el["y"], el["width"], el["height"])
+        if not el["name"] or key not in kept:
+            kept[key] = len(out)
+            out.append(el)
+        elif "_action" in el and "_action" not in out[kept[key]]:
+            out[kept[key]] = el
+    return out
+
+
+def _window_frame(query: str, retried: bool = False):
+    """Resolve a window to its accessible frame. Returns (window, frame, notes)."""
     if not atspi.available():
         raise ToolError(atspi.unavailable_reason())
     wins = _snapshot()
@@ -1583,26 +1883,20 @@ def _window_elements(query: str, retried: bool = False):
             # again - it lasts only until the accessibility bus restarts.
             if atspi.enable_accessibility():
                 time.sleep(0.6)
-                notes.append("Accessibility was switched on for this session "
-                             "(it resets at logout). Applications started before "
-                             "that may need restarting to publish their controls.")
-                return _window_elements(query, retried=True)
+                win, frame, more = _window_frame(query, retried=True)
+                return win, frame, [
+                    "Accessibility was switched on for this session (it resets "
+                    "at logout). Applications started before that may need "
+                    "restarting to publish their controls."] + more
         if note:
             notes.append(note)
         if frame is None:
             raise ToolError(
                 f"{windowstate.label(win)} publishes no accessibility tree. "
                 "Fall back to screenshot coordinates.")
-        elements, info = atspi.collect(
-            frame, (int(win["x"]), int(win["y"])),
-            (int(win["width"]), int(win["height"])))
     except atspi.AtspiError as exc:
         raise ToolError(str(exc)) from exc
-    if info.get("offset_warning"):
-        notes.append(info["offset_warning"])
-    if info.get("truncated"):
-        notes.append("The tree was too large to read completely; results are partial.")
-    return win, frame, elements, info, notes
+    return win, frame, notes
 
 
 def _filter_elements(elements: list[dict], name: str | None, role: str | None,
@@ -1647,16 +1941,28 @@ def _public(element: dict, index: int) -> dict:
                                     "'entry', 'menu item', 'check box'."},
             "include_disabled": {"type": "boolean", "default": True},
             "limit": {"type": "integer", "default": 80, "minimum": 1, "maximum": 500},
+            "verbose": {"type": "boolean", "default": False,
+                        "description": "JSON with every field instead of one "
+                                       "line per element."},
         },
         "required": ["window"],
     },
     annotations={"readOnlyHint": True, "title": "List elements"},
 )
 def tool_list_elements(window: str, name: str | None = None, role: str | None = None,
-                       include_disabled: bool = True, limit: int = 80):
+                       include_disabled: bool = True, limit: int = 80,
+                       verbose: bool = False):
     win, _frame, elements, _info, notes = _window_elements(window)
     matched = _filter_elements(elements, name, role, include_disabled)
     shown = matched[:max(1, int(limit))]
+    if not verbose:
+        lines = [f"{windowstate.label(win)}: {len(shown)} elements "
+                 "(index role \"name\" x,y wxh; click_element takes name/role/index)"]
+        lines += [_element_line(el, i) for i, el in enumerate(shown)]
+        if len(matched) > len(shown):
+            lines.append(f"... {len(matched) - len(shown)} more; narrow with name or role.")
+        lines += [f"Note: {n}" for n in notes]
+        return "\n".join(lines)
     result = {
         "window": windowstate.label(win),
         "count": len(shown),
@@ -1668,6 +1974,28 @@ def tool_list_elements(window: str, name: str | None = None, role: str | None = 
     if notes:
         result["notes"] = notes
     return result
+
+
+#: Actions that mean "press it"; listing them on every button says nothing.
+_PLAIN_ACTIONS = {"click", "press", "activate", "toggle"}
+
+
+def _element_line(el: dict, index: int) -> str:
+    """'12 button "3" 3180,958 64x44' plus whatever is unusual about it."""
+    line = (f'{index} {el["role"]} "{el["name"][:60]}" {el["x"]},{el["y"]} '
+            f'{el["width"]}x{el["height"]}')
+    states = [s for s in el.get("states", ()) if s != "focused"] + (
+        ["focused"] if "focused" in el.get("states", ()) else [])
+    if states:
+        line += f" [{', '.join(states)}]"
+    actions = el.get("actions") or []
+    if not actions:
+        line += " [no action]"
+    elif any(a.lower() not in _PLAIN_ACTIONS for a in actions):
+        line += f" actions: {', '.join(actions)}"
+    if el.get("value"):
+        line += f' = "{el["value"]}"'
+    return line
 
 
 def _pick_element(matches: list[dict], name: str | None, role: str | None,
@@ -1698,7 +2026,7 @@ ELEMENT_METHODS = ["auto", "action", "mouse"]
 
 def _click_element(window: str, name: str | None, role: str | None,
                    index: int | None, button: str, count: int,
-                   method: str) -> tuple[str, tuple[int, int]]:
+                   method: str, act: "Action | None" = None) -> tuple[str, tuple[int, int]]:
     """Find an element and click (or activate) it. Returns (text, point).
 
     A control's own accessibility action is more dependable than a mouse
@@ -1721,35 +2049,36 @@ def _click_element(window: str, name: str | None, role: str | None,
     if method == "action" or (method == "auto" and plain_left and "_action" in el):
         if "_action" not in el:
             raise ToolError(f"{what} exposes no action; use method 'mouse'.")
-        #: Bring the window forward so the result is visible, but the action
-        #: itself does not depend on it, so a failure to raise is not an error.
-        try:
-            _guard(_snapshot(), str(win["id"]), None, None)
-        except ToolError:
-            pass
+        #: The action needs neither the pointer nor focus, so the window is
+        #: left where it is: raising it would take focus from whatever the
+        #: user is working in.
         if atspi.do_action(frame, el["_path"], el["_action"]):
-            return (f"Activated {what} in {windowstate.label(win)} via its "
-                    f"accessibility action.{extra}"), point
+            devices.note(devices.ACTION)
+            return (f"Pressed {what} in {windowstate.label(win)} via its "
+                    f"accessibility action, in the background (window not "
+                    f"raised, focus untouched).{extra}"), point
         if method == "action":
             raise ToolError(f"{what} did not accept its action; use method 'mouse'.")
 
     _require_input()
-    wins, _target = _guard(_snapshot(), str(win["id"]), None, point)
-    landed = windowstate.click_context(wins, *point) if wins else ""
-    input_backend.click(point[0], point[1], button=button, count=int(count))
+    if act is None:
+        act = Action()
+    act.wins, act.target = _guard(_snapshot(), str(win["id"]), None, point)
+    landed = _click(act, point, button, int(count))
     return f"Clicked {what} at {point}{landed}.{extra}", point
 
 
 @server.tool(
     "click_element",
     "Click a control by name or role instead of by coordinates, using the "
-    "window's accessibility tree. The window is raised first, and the click is "
-    "refused if something is covering the control. If several elements match, "
-    "the error lists them with indexes - pass 'index' to pick one. By default "
-    "a plain left click runs the control's own accessibility action when it "
-    "has one - exact, and independent of where the toolkit says the control "
-    "is - and uses the mouse otherwise; set method 'mouse' to always move the "
-    "pointer, or 'action' to never.",
+    "window's accessibility tree. By default a plain left click runs the "
+    "control's own accessibility action when it has one: exact, and done in "
+    "the background - the window is not raised and the user's pointer, "
+    "keyboard and focus are untouched, so it works on a covered window. "
+    "Otherwise (or with method 'mouse') the window is raised and the real "
+    "pointer clicks, refused if something still covers the control. If "
+    "several elements match, the error lists them with indexes - pass "
+    "'index' to pick one.",
     {
         "type": "object",
         "properties": {
@@ -1776,15 +2105,185 @@ def tool_click_element(window: str, name: str | None = None, role: str | None = 
                        method: str = "auto", screenshot_after: str = "monitor",
                        settle_ms: int | None = None):
     act = Action()
-    text, point = _click_element(window, name, role, index, button, count, method)
+    text, point = _click_element(window, name, role, index, button, count, method, act)
     time.sleep(ACTION_PAUSE)
     return _with_shot(text, screenshot_after, point, settle_ms, act)
+
+
+# ------------------------------------------------------- text, no keyboard
+
+
+TEXT_MODES = ["insert", "replace", "append"]
+
+
+def _text_target(window: str, name: str | None, role: str | None,
+                 index: int | None, editable: bool, several: bool = False):
+    """Find a text element. Returns (window, frame, element, notes).
+
+    With several=True, element is a list of every match when more than one
+    fits and no index was given, instead of an error.
+
+    With neither name nor role, the window's focused editable element is
+    used, or its only one.
+    """
+    if not atspi.available():
+        raise ToolError(atspi.unavailable_reason())
+    win, frame, notes = _window_frame(window)
+    try:
+        nodes, complete = atspi.text_nodes(
+            frame, (int(win["x"]), int(win["y"])), editable_only=editable)
+    except atspi.AtspiError as exc:
+        raise ToolError(str(exc)) from exc
+    if not complete:
+        notes.append("The tree was too large to read completely.")
+    matches = _filter_elements(nodes, name, role)
+    if not (name or role) and len(matches) > 1 and index is None:
+        focused = [n for n in matches if n["focused"]]
+        if len(focused) == 1:
+            matches = focused
+        else:
+            #: The text area of an editor is far bigger than any field.
+            matches.sort(key=lambda n: -n["width"] * n["height"])
+            if matches[0]["width"] * matches[0]["height"] > \
+                    4 * matches[1]["width"] * matches[1]["height"]:
+                matches = matches[:1]
+    if not matches:
+        what = "editable text" if editable else "text"
+        raise ToolError(
+            f"No {what} element in {windowstate.label(win)} matches name={name!r} "
+            f"role={role!r}."
+            + (" type_element needs one that accepts text through the "
+               "accessibility interface; otherwise focus the field and use "
+               "type_text (which takes the keyboard)." if editable else ""))
+    if several and index is None and len(matches) > 1:
+        return win, frame, matches[:8], notes
+    el = _pick_element(matches, name, role, index, win)
+    return win, frame, el, notes
+
+
+def _type_element(window: str, text: str, name: str | None = None,
+                  role: str | None = None, index: int | None = None,
+                  mode: str = "insert") -> str:
+    if mode not in TEXT_MODES:
+        raise ToolError(f"mode must be one of: {', '.join(TEXT_MODES)}")
+    win, frame, el, notes = _text_target(window, name, role, index, editable=True)
+    what = f'{el["role"]} "{el["name"][:40]}"' if el["name"] else el["role"]
+    if not el["_editable_iface"]:
+        raise ToolError(
+            f"{what} in {windowstate.label(win)} is editable but does not accept "
+            "text through the accessibility interface. Focus it and use "
+            "type_text instead (that takes the keyboard).")
+    try:
+        offset, total = atspi.edit_text(frame, el["_path"], str(text), mode)
+    except atspi.AtspiError as exc:
+        raise ToolError(f"{exc} Focus the field and use type_text instead "
+                        "(that takes the keyboard).") from exc
+    devices.note(devices.EDITABLE_TEXT)
+    done = {"replace": "Replaced the text of",
+            "append": "Appended to", "insert": f"Inserted at offset {offset} of"}[mode]
+    extra = f" Note: {' '.join(notes)}" if notes else ""
+    return (f"{done} {what} in {windowstate.label(win)}: {len(text)} characters, "
+            f"in the background (no keyboard, focus untouched). It now holds "
+            f"{total} characters.{extra}")
+
+
+def _read_element_text(window: str, name: str | None = None, role: str | None = None,
+                       index: int | None = None, max_chars: int = 2000) -> str:
+    win, frame, el, notes = _text_target(window, name, role, index, editable=False,
+                                         several=True)
+    if isinstance(el, list):
+        #: Several fit: show each briefly rather than make the caller guess
+        #: an index and come back.
+        parts = [f"{len(el)} elements in {windowstate.label(win)} match; pass "
+                 "index to read one in full:"]
+        for i, item in enumerate(el):
+            try:
+                text, total = atspi.read_text(frame, item["_path"], 200)
+            except atspi.AtspiError as exc:
+                text, total = f"(unreadable: {exc})", 0
+            what = f'{item["role"]} "{item["name"][:40]}"' if item["name"] else item["role"]
+            more = f" (+{total - len(text)} more)" if total > len(text) else ""
+            parts.append(f"[{i}] {what} at {tuple(item['center'])}: {text!r}{more}")
+        return "\n".join(parts)
+    try:
+        text, total = atspi.read_text(frame, el["_path"], max(1, int(max_chars)))
+    except atspi.AtspiError as exc:
+        raise ToolError(str(exc)) from exc
+    what = f'{el["role"]} "{el["name"][:40]}"' if el["name"] else el["role"]
+    head = f"{what} in {windowstate.label(win)}, {total} characters"
+    if total > len(text):
+        head += f" (first {len(text)} shown)"
+    if notes:
+        head += f". Note: {' '.join(notes)}"
+    return f"{head}:\n{text}"
+
+
+ELEMENT_LOOKUP = {
+    "window": {"type": "string",
+               "description": "Window title substring, app name, or id."},
+    "name": {"type": "string",
+             "description": "The element's accessible name (case-insensitive "
+                            "substring). Omit name and role for the window's "
+                            "focused or main text area."},
+    "role": {"type": "string",
+             "description": "Element type, e.g. 'text', 'entry'."},
+    "index": {"type": "integer", "minimum": 0,
+              "description": "Which match to use when several fit."},
+}
+
+
+@server.tool(
+    "type_element",
+    "Put text into a text field or editor through the accessibility interface, "
+    "without the keyboard: the window does not need focus and is not raised, so "
+    "the user can keep working. mode 'insert' (at the caret), 'append' (at the "
+    "end) or 'replace' (all of it). Fails with an explanation if the element "
+    "does not accept text this way - then focus it and use type_text.",
+    {
+        "type": "object",
+        "properties": {
+            **ELEMENT_LOOKUP,
+            "text": {"type": "string"},
+            "mode": {"type": "string", "enum": TEXT_MODES, "default": "insert"},
+        },
+        "required": ["window", "text"],
+    },
+    annotations={"title": "Type into element"},
+)
+def tool_type_element(window: str, text: str, name: str | None = None,
+                      role: str | None = None, index: int | None = None,
+                      mode: str = "insert"):
+    act = Action(typed=True)
+    result = _type_element(window, text, name, role, index, mode)
+    return _with_shot(result, "none", None, None, act)
+
+
+@server.tool(
+    "read_element_text",
+    "Read the text of a field, editor, or label through the accessibility "
+    "interface - to check what a field or document contains without a "
+    "screenshot. Works on background windows.",
+    {
+        "type": "object",
+        "properties": {
+            **ELEMENT_LOOKUP,
+            "max_chars": {"type": "integer", "default": 2000, "minimum": 1,
+                          "maximum": 100000},
+        },
+        "required": ["window"],
+    },
+    annotations={"readOnlyHint": True, "title": "Read element text"},
+)
+def tool_read_element_text(window: str, name: str | None = None, role: str | None = None,
+                           index: int | None = None, max_chars: int = 2000):
+    return _read_element_text(window, name, role, index, max_chars)
 
 
 # ---------------------------------------------------------------------- batch
 
 BATCH_ACTIONS = ["click", "move", "drag", "scroll", "type", "keys", "wait",
-                 "wait_for", "focus_window", "assert", "if_window", "click_element"]
+                 "wait_for", "focus_window", "assert", "if_window", "click_element",
+                 "type_element", "read_element_text"]
 MAX_BATCH_STEPS = 50
 MAX_BATCH_DEPTH = 3
 _POINTER_ACTIONS = ("click", "move", "drag", "scroll")
@@ -1833,6 +2332,8 @@ def _check_assertion(kind: str, value: str, wins: list[dict]) -> str | None:
             return (f"expected focus on {value!r}, but "
                     f"{windowstate.label(focus)} has it")
         return None
+    if kind == "dialog":
+        return _check_dialog(value, wins)
     hits = [w for w in wins if windowstate.matches(w, value)]
     if kind == "window_exists" and not hits:
         open_ = ", ".join(f'"{windowstate.short(w, 30)}"' for w in wins[:6])
@@ -1842,7 +2343,26 @@ def _check_assertion(kind: str, value: str, wins: list[dict]) -> str | None:
     return None
 
 
-ASSERT_KINDS = ("focused", "window_exists", "window_gone")
+def _check_dialog(value: str, wins: list[dict]) -> str | None:
+    """None if a dialog matching value is open: a dialog window, or one drawn
+    inside the focused window."""
+    needle = value.lower()
+    for win in wins:
+        if windowstate.is_dialog(win) and windowstate.visible(win) \
+                and windowstate.matches(win, value):
+            return None
+    focus = windowstate.focused_of(wins)
+    inner = _inspect(focus)
+    for dialog in inner:
+        if needle in f'{dialog.get("title", "")} {dialog.get("message", "")}'.lower():
+            return None
+    seen = [f'"{d.get("title", "")}"' for d in inner] + [
+        f'"{windowstate.short(w, 30)}"' for w in wins if windowstate.is_dialog(w)]
+    return (f"no dialog matching {value!r} is open"
+            + (f" (open: {', '.join(seen)})" if seen else ""))
+
+
+ASSERT_KINDS = ("focused", "window_exists", "window_gone", "dialog")
 
 
 def _run_assert(step: dict) -> str:
@@ -1866,45 +2386,63 @@ def _run_assert(step: dict) -> str:
 def _run_step(step: dict, ctx: dict) -> str:
     """Run one step and describe it. Raises ToolError (or KeyError) on failure."""
     action = step.get("action")
+    act = ctx.get("act")
+    if act is None and action in _INPUT_ACTIONS + ("click_element",):
+        act = ctx["act"] = Action()
     if action in _INPUT_ACTIONS:
         _require_input()
+        if action in _POINTER_ACTIONS:
+            #: The user may have taken the mouse back since the last step;
+            #: clicking now would land wherever they left it.
+            try:
+                devices.check_pointer()
+            except devices.UserMoved as exc:
+                raise _BatchStop(f"step {ctx['num']}: {exc}") from exc
         window, expect = step.get("window"), step.get("expect_window")
-        wins = None
+        act.wins, act.target = None, None
         if window or expect:
-            wins, _ = _guard(_snapshot(), window, expect, _guard_point(step))
+            act.wins, act.target = _guard(_snapshot(), window, expect, _guard_point(step))
         elif action == "click" and windows.fast_listing():
-            wins = _snapshot()
-    else:
-        wins = None
+            act.wins = _snapshot()
 
     if action == "click":
         button = step.get("button", "left")
         count = int(step.get("count", 1))
         x, y = int(step["x"]), int(step["y"])
-        landed = windowstate.click_context(wins, x, y) if wins else ""
-        input_backend.click(x, y, button=button, count=count)
+        landed = _click(act, (x, y), button, count)
         return f"click {button} x{count} at ({x}, {y}){landed}"
     if action == "move":
-        input_backend.move(int(step["x"]), int(step["y"]))
+        point = (int(step["x"]), int(step["y"]))
+        devices.engage(devices.POINTER, point)
+        input_backend.move(*point)
+        devices.placed(point)
         return f"move to ({step['x']}, {step['y']})"
     if action == "drag":
-        input_backend.drag(int(step["from_x"]), int(step["from_y"]),
-                           int(step["to_x"]), int(step["to_y"]),
-                           button=step.get("button", "left"))
+        start = (int(step["from_x"]), int(step["from_y"]))
+        end = (int(step["to_x"]), int(step["to_y"]))
+        _confirm_point(act, start)
+        devices.engage(devices.POINTER, start)
+        input_backend.drag(*start, *end, button=step.get("button", "left"))
+        devices.placed(end)
         return f"drag ({step['from_x']}, {step['from_y']}) -> ({step['to_x']}, {step['to_y']})"
     if action == "scroll":
         x, y = step.get("x"), step.get("y")
+        point = (int(x), int(y)) if x is not None and y is not None else None
         direction = step.get("direction", "down")
         amount = int(step.get("amount", 3))
+        devices.engage(devices.POINTER, point)
         input_backend.scroll(int(x) if x is not None else None,
                              int(y) if y is not None else None,
                              direction=direction, amount=amount)
+        devices.placed(point)
         return f"scroll {direction} {amount}"
     if action == "type":
         text = str(step["text"])
+        devices.engage(devices.KEYBOARD)
         note = input_backend.type_text(text, delay=int(step.get("delay_ms", 12)) / 1000.0)
         return f"type {len(text)} chars ({note})"
     if action == "keys":
+        devices.engage(devices.KEYBOARD)
         try:
             input_backend.press_sequence(str(step["keys"]))
         except ValueError as exc:
@@ -1934,12 +2472,26 @@ def _run_step(step: dict, ctx: dict) -> str:
         except windows.WindowError as exc:
             raise ToolError(str(exc)) from exc
     if action == "click_element":
+        if step.get("method") == "mouse" or step.get("button", "left") != "left" \
+                or int(step.get("count", 1)) != 1:
+            try:
+                devices.check_pointer()
+            except devices.UserMoved as exc:
+                raise _BatchStop(f"step {ctx['num']}: {exc}") from exc
         text, point = _click_element(
             str(step["window"]), step.get("name"), step.get("role"),
             step.get("index"), step.get("button", "left"),
-            int(step.get("count", 1)), step.get("method", "auto"))
+            int(step.get("count", 1)), step.get("method", "auto"), act)
         ctx["point"] = point
         return text
+    if action == "type_element":
+        return _type_element(str(step["window"]), str(step["text"]), step.get("name"),
+                             step.get("role"), step.get("index"),
+                             step.get("mode", "insert"))
+    if action == "read_element_text":
+        return _read_element_text(str(step["window"]), step.get("name"),
+                                  step.get("role"), step.get("index"),
+                                  int(step.get("max_chars", 500)))
     if action == "assert":
         return _run_assert(step)
     if action == "if_window":
@@ -2050,11 +2602,17 @@ class _BatchStop(Exception):
     "condition holds - a title or app substring each), if_window {value, "
     "condition? exists|focused|gone, then: [steps], else: [steps]}, "
     "click_element {window, name?, role?, index?, button?, count?, "
-    "method?} (click a control by accessibility name). Any "
-    "click/move/drag/scroll/type/keys step may carry 'window' (raise that "
-    "window first, refuse if it is still not the one the step would reach) or "
-    "'expect_window' (refuse unless it already is). Put one of those, or an "
-    "assert, ahead of clicks aimed at a window that might be covered.",
+    "method?} (press a control by accessibility name, in the background by "
+    "default), type_element {window, text, name?, role?, index?, mode?} and "
+    "read_element_text {window, name?, role?, index?, max_chars?} (same as "
+    "those tools; the text read is included in the report). assert also takes "
+    "dialog: a title or message substring of an open dialog, including one "
+    "drawn inside a window. Any click/move/drag/scroll/type/keys step may "
+    "carry 'window' (raise that window first, refuse if it is still not the "
+    "one the step would reach) or 'expect_window' (refuse unless it already "
+    "is). Put one of those, or an assert, ahead of clicks aimed at a window "
+    "that might be covered. A batch that uses the real pointer stops if the "
+    "user moves the mouse between its steps.",
     {
         "type": "object",
         "properties": {
@@ -2066,6 +2624,18 @@ class _BatchStop(Exception):
                         "action": {"type": "string", "enum": BATCH_ACTIONS},
                         "window": GUARD_PROPS["window"],
                         "expect_window": GUARD_PROPS["expect_window"],
+                        **{k: {"type": "integer"} for k in (
+                            "x", "y", "from_x", "from_y", "to_x", "to_y",
+                            "count", "amount", "index", "quiet_ms", "max_chars")},
+                        **{k: {"type": "string"} for k in (
+                            "button", "direction", "text", "keys", "condition",
+                            "value", "name", "role", "method", "scope",
+                            "focused", "window_exists", "window_gone", "dialog")},
+                        "mode": {"type": "string", "enum": TEXT_MODES},
+                        "seconds": {"type": "number"},
+                        "timeout_seconds": {"type": "number"},
+                        "then": {"type": "array", "items": {"type": "object"}},
+                        "else": {"type": "array", "items": {"type": "object"}},
                     },
                     "required": ["action"],
                 },
@@ -2086,7 +2656,8 @@ def tool_batch(steps: list, screenshot_after: str = "monitor",
 
     t0 = time.monotonic()
     act = Action(typed=_batch_types(steps))
-    ctx: dict = {"lines": [], "ran": 0, "num": "", "indent": "", "point": None}
+    ctx: dict = {"lines": [], "ran": 0, "num": "", "indent": "", "point": None,
+                 "act": act}
     failure = None
     try:
         _run_steps(steps, ctx)

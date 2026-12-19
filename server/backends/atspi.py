@@ -288,6 +288,10 @@ def collect(frame, origin: tuple[int, int], frame_size: tuple[int, int] | None =
                 comp = node.get_component_iface()
                 box = comp.get_extents(Atspi.CoordType.WINDOW) if comp else None
                 if box is not None and box.width > 0 and box.height > 0:
+                    if not name and role not in (Atspi.Role.TEXT, Atspi.Role.ENTRY):
+                        #: GTK4 menu items and some buttons carry no name of
+                        #: their own; the label inside them is what is shown.
+                        name = _label_text(node, 80)
                     x, y = ox + box.x, oy + box.y
                     item = {
                         "role": node.get_role_name(),
@@ -386,3 +390,277 @@ def unsaved_marker(frame, budget: float = 0.15) -> bool:
         return False
 
     return walk(frame)
+
+
+# ------------------------------------------------------------ window report
+
+
+def _role_set(*names: str) -> frozenset:
+    return frozenset(getattr(Atspi.Role, n) for n in names if hasattr(Atspi.Role, n))
+
+
+def _showing(node) -> bool:
+    try:
+        return node.get_state_set().contains(Atspi.StateType.SHOWING)
+    except GLib.Error:
+        return False
+
+
+def _extents(node):
+    try:
+        comp = node.get_component_iface()
+        return comp.get_extents(Atspi.CoordType.WINDOW) if comp else None
+    except GLib.Error:
+        return None
+
+
+def _label_text(node, limit: int = 120) -> str:
+    """A node's name, or failing that the text of its first named label."""
+    name = (node.get_name() or "").strip()
+    if name:
+        return name[:limit]
+    stack = [node]
+    seen = 0
+    while stack and seen < 30:
+        cur = stack.pop(0)
+        seen += 1
+        try:
+            if cur is not node and cur.get_role() == Atspi.Role.LABEL:
+                text = (cur.get_name() or "").strip()
+                if text:
+                    return text[:limit]
+            stack.extend(c for c in (cur.get_child_at_index(i)
+                                     for i in range(cur.get_child_count())) if c)
+        except GLib.Error:
+            continue
+    return ""
+
+
+def _dialog_info(node, deadline: float) -> dict:
+    """Title, message and button names of a dialog node."""
+    buttons_roles = _role_set("PUSH_BUTTON", "TOGGLE_BUTTON")
+    title = (node.get_name() or "").strip()
+    labels: list[str] = []
+    buttons: list[str] = []
+    stack = [node]
+    seen = 0
+    while stack and seen < 400 and time.monotonic() < deadline:
+        cur = stack.pop()
+        seen += 1
+        try:
+            if cur is not node and not _showing(cur):
+                continue
+            role = cur.get_role()
+            if role in buttons_roles:
+                text = _label_text(cur, 40)
+                if text and text not in buttons:
+                    buttons.append(text)
+                continue
+            if role == Atspi.Role.LABEL:
+                text = (cur.get_name() or "").strip()
+                if text:
+                    labels.append(text)
+            kids = [cur.get_child_at_index(i) for i in range(cur.get_child_count())]
+            stack.extend(reversed([k for k in kids if k is not None]))
+        except GLib.Error:
+            continue
+    if not title and labels:
+        title = labels.pop(0)
+    elif labels and labels[0] == title:
+        labels.pop(0)
+    info = {"role": node.get_role_name(), "title": title[:120], "buttons": buttons[:10]}
+    if labels:
+        message = labels[0]
+        info["message"] = message if len(message) <= 120 else message[:119] + "…"
+    return info
+
+
+def inspect_window(frame, budget: float = 0.2) -> dict:
+    """What a window shows that the compositor does not know about.
+
+    One bounded walk of the window's tree, run after actions, finds:
+
+    dialogs       dialogs drawn inside the window. GTK4/libadwaita (AdwDialog,
+                  AdwAlertDialog) put "Save Changes?" inside the parent window
+                  rather than in a window of its own, so the window list never
+                  shows it.
+    unsaved       a 'modified' marker in the header (see unsaved_marker).
+    header_title  the title shown in the header bar. Applications do not always
+                  update their window title: GNOME Text Editor keeps the title
+                  of a closed draft after the window has gone back to "Text
+                  Editor", and that stale title is all the compositor has.
+    complete      False if the budget ran out before the walk finished.
+    """
+    _init()
+    start = time.monotonic()
+    deadline = start + budget
+    dialogs_roles = _role_set("ALERT", "DIALOG", "FILE_CHOOSER")
+    #: A label inside one of these is the control's caption (Calculator's
+    #: "Basic" mode switch sits where a title would), not a title.
+    controls = _role_set("PUSH_BUTTON", "TOGGLE_BUTTON", "MENU", "MENU_ITEM",
+                         "COMBO_BOX", "PAGE_TAB", "LIST_ITEM", "LINK")
+    out: dict = {"dialogs": [], "unsaved": False, "header_title": None, "complete": True}
+    frame_box = _extents(frame)
+    width = frame_box.width if frame_box is not None else 0
+    header: list[tuple[int, str]] = []
+    seen = [0]
+
+    try:
+        if frame.get_role() in dialogs_roles:
+            out["dialogs"].append(_dialog_info(frame, deadline))
+            out["dialogs"][-1]["whole_window"] = True
+    except GLib.Error:
+        pass
+
+    def walk(node, depth: int, in_control: bool = False) -> None:
+        if not out["complete"]:
+            return
+        seen[0] += 1
+        if seen[0] > 2500 or time.monotonic() > deadline:
+            out["complete"] = False
+            return
+        try:
+            if depth > 0 and not _showing(node):
+                return
+            role = node.get_role()
+            if depth > 0 and role in dialogs_roles:
+                out["dialogs"].append(_dialog_info(node, deadline + 0.1))
+                return
+            in_control = in_control or role in controls
+            if role == Atspi.Role.LABEL:
+                name = (node.get_name() or "").strip()
+                if name:
+                    box = _extents(node)
+                    if box is not None and 0 <= box.y < 90:
+                        if name in _MARKERS:
+                            out["unsaved"] = True
+                        elif (not in_control and len(name) > 1 and box.y < 60
+                              and box.height < 40 and width
+                              and abs(box.x + box.width / 2 - width / 2) < width * 0.12):
+                            header.append((box.y, name))
+            for i in range(node.get_child_count()):
+                child = node.get_child_at_index(i)
+                if child is not None:
+                    walk(child, depth + 1, in_control)
+        except GLib.Error:
+            return
+
+    walk(frame, 0)
+    if header:
+        out["header_title"] = min(header)[1]
+    return out
+
+
+# --------------------------------------------------------------- text access
+
+
+_TEXT_ROLES_NAMES = ("TEXT", "ENTRY", "PASSWORD_TEXT", "PARAGRAPH", "DOCUMENT_TEXT",
+                     "TERMINAL", "SPIN_BUTTON", "LABEL", "HEADING", "STATIC",
+                     "DOCUMENT_FRAME", "COMBO_BOX", "EDITBAR")
+
+
+def text_nodes(frame, origin: tuple[int, int], editable_only: bool = False,
+               budget: float = 1.5) -> tuple[list[dict], bool]:
+    """Visible nodes with text: (items, complete).
+
+    Each item has role, name, bounds, editable, focused, chars and _path.
+    """
+    _init()
+    roles = _role_set(*_TEXT_ROLES_NAMES)
+    start = time.monotonic()
+    ox, oy = origin
+    found: list[dict] = []
+    complete = [True]
+    seen = [0]
+
+    def walk(node, depth: int, path: tuple) -> None:
+        if not complete[0]:
+            return
+        seen[0] += 1
+        if seen[0] > MAX_NODES or time.monotonic() - start > budget:
+            complete[0] = False
+            return
+        try:
+            states = node.get_state_set()
+            if depth > 0 and not (states.contains(Atspi.StateType.SHOWING)
+                                  and states.contains(Atspi.StateType.VISIBLE)):
+                return
+            role = node.get_role()
+            editable = states.contains(Atspi.StateType.EDITABLE)
+            if role in roles and (editable or not editable_only) \
+                    and node.get_text_iface() is not None:
+                box = _extents(node)
+                if box is not None and box.width > 0 and box.height > 0:
+                    found.append({
+                        "role": node.get_role_name(),
+                        "name": node.get_name() or "",
+                        "x": ox + box.x, "y": oy + box.y,
+                        "width": box.width, "height": box.height,
+                        "center": [ox + box.x + box.width // 2,
+                                   oy + box.y + box.height // 2],
+                        "editable": editable,
+                        "focused": states.contains(Atspi.StateType.FOCUSED),
+                        "chars": Atspi.Text.get_character_count(node),
+                        "_editable_iface": node.get_editable_text_iface() is not None,
+                        "_path": path,
+                    })
+            for i in range(node.get_child_count()):
+                child = node.get_child_at_index(i)
+                if child is not None:
+                    walk(child, depth + 1, path + (i,))
+        except GLib.Error:
+            return
+
+    walk(frame, 0, ())
+    return found, complete[0]
+
+
+def _resolve(frame, path: tuple):
+    node = frame
+    for index in path:
+        node = node.get_child_at_index(index)
+        if node is None:
+            raise AtspiError("The element went away before it could be used.")
+    return node
+
+
+def read_text(frame, path: tuple, max_chars: int = 4000) -> tuple[str, int]:
+    """(text, total characters) of a node, cut at max_chars."""
+    _init()
+    try:
+        node = _resolve(frame, path)
+        count = Atspi.Text.get_character_count(node)
+        return Atspi.Text.get_text(node, 0, min(count, max_chars)), count
+    except GLib.Error as exc:
+        raise AtspiError(f"Reading the text failed: {exc.message}") from exc
+
+
+def edit_text(frame, path: tuple, text: str, mode: str) -> tuple[int, int]:
+    """Put text into an editable node without keyboard focus.
+
+    mode: insert (at the caret), append (at the end) or replace (everything).
+    Returns (offset the text went in at, character count afterwards).
+    """
+    _init()
+    try:
+        node = _resolve(frame, path)
+        if node.get_editable_text_iface() is None:
+            raise AtspiError("This element does not accept text through the "
+                             "accessibility interface.")
+        count = Atspi.Text.get_character_count(node)
+        if mode == "replace":
+            ok = Atspi.EditableText.set_text_contents(node, text)
+            offset = 0
+        else:
+            offset = count
+            if mode == "insert":
+                caret = Atspi.Text.get_caret_offset(node)
+                if 0 <= caret <= count:
+                    offset = caret
+            # GTK reads the length in bytes, as gtk_editable_insert_text does.
+            ok = Atspi.EditableText.insert_text(node, offset, text, len(text.encode("utf-8")))
+        if not ok:
+            raise AtspiError("The application refused the edit.")
+        return offset, Atspi.Text.get_character_count(node)
+    except GLib.Error as exc:
+        raise AtspiError(f"Editing the text failed: {exc.message}") from exc
