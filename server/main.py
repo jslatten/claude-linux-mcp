@@ -31,7 +31,7 @@ from backends import gnome_helper, apps, atspi, clipboard, input as input_backen
 from backends import keymap  # noqa: E402
 from mcp_server import MCPServer, ToolError, dumps, log  # noqa: E402
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 # ------------------------------------------------------------------- settings
 
@@ -589,8 +589,9 @@ def tool_press_keys(keys: str, hold_seconds: float | None = None,
     return _with_shot(f"Pressed {keys}", screenshot_after, None, settle_ms, act)
 
 
-#: Methods of the current GNOME helper extension (version 5).
-HELPER_METHODS = ("WaitStable", "ScreenshotScaled", "WindowAt", "ShowIndicator")
+#: Methods of the current GNOME helper extension (version 6).
+HELPER_METHODS = ("WaitStable", "ScreenshotScaled", "WindowAt", "ShowIndicator",
+                  "Reload")
 
 
 @server.tool(
@@ -647,8 +648,8 @@ def tool_desktop_info(refresh: bool = False, verbose: bool = False):
         m in feats for m in HELPER_METHODS) if feats else None
     if feats and not info["helper_up_to_date"]:
         info["helper_note"] = ("The installed GNOME helper extension is older than "
-                               "this server: run scripts/install-gnome-extension.sh "
-                               "and log out and in again for compositor-checked "
+                               "this server: run scripts/reload-gnome-extension.sh "
+                               "(or install it and log out and in) for compositor-checked "
                                "clicks, the on-screen indicator, compositor-based "
                                "wait_for and fast screenshots. Everything else "
                                "works without it.")

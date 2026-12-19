@@ -377,6 +377,19 @@ the pointer is compared with where the server last left it before each
 pointer step; if the user has moved it, the batch stops with
 `step N: the user moved the pointer (expected x,y, found x,y)`.
 
+### Updating the GNOME helper without logging out
+
+`scripts/reload-gnome-extension.sh` installs the helper from this checkout and
+swaps it into the running GNOME Shell (Wayland cannot restart the Shell, and
+it normally reads extension code only at login). From helper version 6 the
+extension does this itself through its `Reload` D-Bus method: it re-imports its
+own installed `extension.js` and swaps the new code in, keeping the old version
+if the new file fails to load. With an older helper the script instead copies
+a one-line command (`scripts/lg-reload.js`) to the clipboard and explains how to
+paste it into Looking Glass (Alt+F2, `lg`) - needed once; every later run is
+hands-off. `--no-install` reloads what is already installed. Restart the MCP
+server afterwards so it sees the new methods.
+
 ### Faster capture on GNOME
 
 Version 4 of the helper extension shrinks the capture on the GPU inside the

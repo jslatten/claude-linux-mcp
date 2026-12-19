@@ -28,6 +28,10 @@ try {
 
 const DBUS_PATH = '/com/anthropic/ClaudeComputerUse';
 
+// Changes every time this file is evaluated, so a caller can tell that a
+// Reload really put new code in place.
+const LOADED_AT = `${Date.now()}-${GLib.uuid_string_random().slice(0, 8)}`;
+
 const DBUS_INTERFACE = `
 <node>
   <interface name="com.anthropic.ClaudeComputerUse">
@@ -98,6 +102,12 @@ const DBUS_INTERFACE = `
     </method>
     <method name="HideIndicator">
       <arg type="i" direction="in" name="delay_ms"/>
+    </method>
+    <method name="HelperInfo">
+      <arg type="s" direction="out" name="info_json"/>
+    </method>
+    <method name="Reload">
+      <arg type="s" direction="out" name="status"/>
     </method>
   </interface>
 </node>`;
@@ -719,6 +729,43 @@ export default class ClaudeComputerUseExtension extends Extension {
         };
     }
 
+    // ---------------------------------------------------------------- reload
+
+    HelperInfo() {
+        return JSON.stringify({
+            version: this.metadata?.version ?? null,
+            loaded_at: LOADED_AT,
+        });
+    }
+
+    // Replace this extension's running code with the extension.js installed
+    // in its own directory, without logging out. GNOME Shell on Wayland
+    // cannot restart in place and only reads extension code at login; this
+    // does what an extension developer does by hand in Looking Glass: import
+    // the file again under a new URL (so the module cache misses), build a new
+    // extension object, and swap it in through the extension manager's
+    // disable/enable path. Only the extension's own installed files are ever
+    // loaded - nothing a caller passes in - so this gives a session-bus
+    // client no more than writing those files already does at next login.
+    //
+    // The reply goes out first and the swap runs afterwards, because
+    // disabling this object unexports the interface the call came in on.
+    // A file that fails to load leaves the running version untouched; a
+    // failure during the swap puts the previous object back. The outcome is
+    // logged to the journal with the prefix [claude-cu-reload], and
+    // HelperInfo's loaded_at changes once the new code is running.
+    Reload() {
+        const uuid = this.uuid;
+        const dir = this.dir;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            reloadExtension(uuid, dir).then(
+                msg => console.log(`[claude-cu-reload] ${msg}`),
+                e => console.log(`[claude-cu-reload] ERROR before any change: ${e}`));
+            return GLib.SOURCE_REMOVE;
+        });
+        return 'scheduled';
+    }
+
     GetMonitors() {
         const monitors = Main.layoutManager.monitors.map(mon => ({
             index: mon.index,
@@ -730,5 +777,46 @@ export default class ClaudeComputerUseExtension extends Extension {
             primary: mon.index === Main.layoutManager.primaryIndex,
         }));
         return JSON.stringify(monitors);
+    }
+}
+
+async function reloadExtension(uuid, dir) {
+    const {ExtensionState} = await import('resource:///org/gnome/shell/misc/extensionUtils.js');
+    const manager = Main.extensionManager;
+    const ext = manager.lookup(uuid);
+    if (!ext || ext.state !== ExtensionState.ACTIVE)
+        throw new Error('the extension is not active');
+
+    const [, bytes] = dir.get_child('metadata.json').load_contents(null);
+    const metadata = JSON.parse(new TextDecoder().decode(bytes));
+    const file = dir.get_child('extension.js');
+    const module = await import(`${file.get_uri()}?reload=${GLib.uuid_string_random()}`);
+    const next = new module.default({...metadata, dir: ext.dir, path: ext.path});
+
+    const prev = ext.stateObj;
+    const prevMetadata = ext.metadata;
+    const order = [...manager._extensionOrder];
+    const index = order.indexOf(uuid);
+    try {
+        await manager._callExtensionDisable(uuid);
+        if (ext.state !== ExtensionState.INACTIVE)
+            throw new Error('disable did not finish');
+        ext.stateObj = next;
+        ext.metadata = {...prevMetadata, ...metadata};
+        await manager._callExtensionEnable(uuid);
+        if (ext.state !== ExtensionState.ACTIVE || ext.stateObj !== next)
+            throw new Error('the new version did not become active');
+        const now = manager._extensionOrder.indexOf(uuid);
+        if (now >= 0)
+            manager._extensionOrder.splice(now, 1);
+        manager._extensionOrder.splice(index, 0, uuid);
+        return `OK: version ${metadata.version} active`;
+    } catch (e) {
+        ext.stateObj = prev;
+        ext.metadata = prevMetadata;
+        if (ext.state !== ExtensionState.INACTIVE)
+            manager._changeExtensionState(ext, ExtensionState.INACTIVE);
+        await manager._callExtensionEnable(uuid);
+        return `FAILED, previous version restored: ${e}`;
     }
 }
