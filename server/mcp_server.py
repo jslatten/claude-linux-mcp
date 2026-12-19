@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import traceback
 from typing import Any, Callable
 
@@ -62,6 +63,9 @@ class MCPServer:
         self._protocol = DEFAULT_PROTOCOL
         #: Called after every tool call, whether it succeeded or not.
         self.after_call: Callable[[], None] | None = None
+        #: Called with (tool name, arguments, result, seconds) after every
+        #: tool call, e.g. to record a session for benchmarking.
+        self.on_result: Callable[[str, dict, dict, float], None] | None = None
 
     # ------------------------------------------------------------ registration
 
@@ -124,9 +128,18 @@ class MCPServer:
             args = params.get("arguments") or {}
             if not isinstance(args, dict):
                 raise JsonRpcError(INVALID_PARAMS, "arguments must be an object")
+            started = time.monotonic()
+            result = None
             try:
-                return self._call(tool_name, tool, args)
+                result = self._call(tool_name, tool, args)
+                return result
             finally:
+                if self.on_result is not None and result is not None:
+                    try:
+                        self.on_result(tool_name, args, result,
+                                       time.monotonic() - started)
+                    except Exception:  # noqa: BLE001 - never fails a call
+                        log(f"on_result hook failed:\n{traceback.format_exc()}")
                 if self.after_call is not None:
                     try:
                         self.after_call()

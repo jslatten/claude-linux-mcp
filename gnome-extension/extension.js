@@ -233,12 +233,33 @@ export default class ClaudeComputerUseExtension extends Extension {
         } catch (_e) {
             here = true;
         }
+        // Where the application's own content starts. For an X11 client the
+        // window manager draws the title bar, and the application (and its
+        // accessibility tree) measures from below it; the frame rect above
+        // includes it. Reported only when the two differ.
+        let client = null;
+        try {
+            const c = win.frame_rect_to_client_rect(rect);
+            if (c && (c.x !== rect.x || c.y !== rect.y ||
+                      c.width !== rect.width || c.height !== rect.height))
+                client = {x: c.x, y: c.y, width: c.width, height: c.height};
+        } catch (_e) {
+            client = null;
+        }
+        let clientType = null;
+        try {
+            clientType = win.get_client_type() === Meta.WindowClientType.X11 ? 'x11' : 'wayland';
+        } catch (_e) {
+            clientType = null;
+        }
         return {
             id: String(win.get_id()),
             title: win.get_title() ?? '',
             app: win.get_wm_class() ?? '',
             wm_class: win.get_wm_class_instance() ?? '',
             pid: win.get_pid(),
+            client,
+            client_type: clientType,
             workspace,
             x: rect.x,
             y: rect.y,
@@ -635,6 +656,12 @@ export default class ClaudeComputerUseExtension extends Extension {
         return Main.layoutManager.monitors[index] ?? Main.layoutManager.primaryMonitor;
     }
 
+    // Four solid strips and a badge, built once and then only moved, shown
+    // and hidden. An earlier version drew one monitor-sized widget with an
+    // inset box-shadow and destroyed it on every hide: St renders a shadow
+    // with a CPU blur over the whole area, so each show stalled the Shell's
+    // main loop - and every D-Bus call behind it, the clicks' own WindowAt and
+    // GetPointer included - for 250-550 ms.
     _buildIndicator() {
         const rgb = this._accent();
         const frame = new St.Widget({
@@ -642,9 +669,25 @@ export default class ClaudeComputerUseExtension extends Extension {
             reactive: false,
             can_focus: false,
             track_hover: false,
-            style: `border: 4px solid rgba(${rgb},0.95);` +
-                `box-shadow: inset 0 0 14px 2px rgba(${rgb},0.55);`,
         });
+        const edges = [0, 1, 2, 3].map(() => new St.Widget({
+            reactive: false,
+            style: `background-color: rgba(${rgb},0.95);`,
+        }));
+        edges.forEach(edge => frame.add_child(edge));
+        const layoutEdges = () => {
+            const w = frame.width, h = frame.height, t = 4;
+            edges[0].set_position(0, 0);
+            edges[0].set_size(w, t);
+            edges[1].set_position(0, h - t);
+            edges[1].set_size(w, t);
+            edges[2].set_position(0, 0);
+            edges[2].set_size(t, h);
+            edges[3].set_position(w - t, 0);
+            edges[3].set_size(t, h);
+        };
+        frame.connect('notify::width', layoutEdges);
+        frame.connect('notify::height', layoutEdges);
         const badge = new St.Label({
             text: 'Claude is using the mouse and keyboard',
             reactive: false,
@@ -683,17 +726,22 @@ export default class ClaudeComputerUseExtension extends Extension {
             this._indicator = this._buildIndicator();
         const mon = this._monitorFor(x, y);
         const ind = this._indicator;
-        ind.set_position(mon.x, mon.y);
-        ind.set_size(mon.width, mon.height);
-        // Keep it above anything raised into uiGroup since it was added.
-        Main.layoutManager.uiGroup.set_child_above_sibling(ind, null);
-        ind.show();
+        // Nothing to relayout or repaint when it is already up where it
+        // belongs, which is every pointer step after the first.
+        if (!(ind.visible && ind.x === mon.x && ind.y === mon.y &&
+              ind.width === mon.width && ind.height === mon.height)) {
+            ind.set_position(mon.x, mon.y);
+            ind.set_size(mon.width, mon.height);
+            // Keep it above anything raised into uiGroup since it was added.
+            Main.layoutManager.uiGroup.set_child_above_sibling(ind, null);
+            ind.show();
+        }
         // A server that dies mid-action must not leave the border up forever.
         this._clearIndicatorTimer('_indicatorFailsafe');
         this._indicatorFailsafe = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
             Math.max(500, Math.min(maxMs > 0 ? maxMs : 10000, 120000)), () => {
                 this._indicatorFailsafe = 0;
-                this._destroyIndicator();
+                this._indicator?.hide();
                 return GLib.SOURCE_REMOVE;
             });
     }
@@ -703,14 +751,17 @@ export default class ClaudeComputerUseExtension extends Extension {
         if (!this._indicator)
             return;
         if (delayMs <= 0) {
-            this._destroyIndicator();
+            this._clearIndicatorTimer('_indicatorFailsafe');
+            this._indicator.hide();
             return;
         }
         // Delayed, so back-to-back steps and calls do not make it flicker;
-        // a ShowIndicator in the meantime cancels this.
+        // a ShowIndicator in the meantime cancels this. Hidden, not
+        // destroyed: the next show then costs nothing to build.
         this._indicatorHide = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
             this._indicatorHide = 0;
-            this._destroyIndicator();
+            this._clearIndicatorTimer('_indicatorFailsafe');
+            this._indicator?.hide();
             return GLib.SOURCE_REMOVE;
         });
     }

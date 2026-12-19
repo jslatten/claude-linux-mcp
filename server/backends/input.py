@@ -12,6 +12,7 @@ Backends, in preference order:
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -283,7 +284,9 @@ def click(x: int | None = None, y: int | None = None, button: str = "left",
     backend = get_backend()
     if x is not None and y is not None:
         backend.move(x, y)
-        time.sleep(0.05)
+        #: One frame, so the application has the pointer over the target
+        #: (hover, enter) before the press arrives.
+        time.sleep(0.025)
     for i in range(count):
         if i:
             time.sleep(delay)
@@ -292,27 +295,121 @@ def click(x: int | None = None, y: int | None = None, button: str = "left",
         backend.button(button, False)
 
 
+#: Default drag: what toolkits need is intermediate motion events while the
+#: button is held, not wall-clock time, so a short drag with a handful of
+#: steps is as dependable as the old fixed half second.
+DRAG_MS = 120
+DRAG_STEPS = 8
+#: Time on either side of the press and release: the press has to reach the
+#: application at the start point before the motion does, and the last motion
+#: before the release.
+EDGE_PAUSE = 0.01
+#: A path is paced by its motion events, not by a fixed duration: this much
+#: per event, and at least PATH_MIN_MS in all.
+PATH_MS_PER_EVENT = 2
+PATH_MIN_MS = 30
+
+
 def drag(from_x: int, from_y: int, to_x: int, to_y: int,
-         button: str = "left", steps: int = 24) -> None:
+         button: str = "left", steps: int = DRAG_STEPS,
+         duration: float = DRAG_MS / 1000.0) -> None:
     """Press, move in increments, release.
 
     Intermediate steps matter: many toolkits start a drag only after seeing
     motion while the button is held, and ignore a single teleporting jump.
+    Raise duration for an application that drops fast drags.
     """
+    path([(from_x, from_y), (to_x, to_y)], button=button, duration=duration,
+         min_steps=max(1, int(steps)))
+
+
+def _interpolate(points: list[tuple[int, int]], min_steps: int,
+                 max_gap: float) -> list[tuple[int, int]]:
+    """Points along a polyline, no further apart than max_gap pixels.
+
+    A segment gets at least its share of min_steps so even a short drag has
+    several motion events.
+    """
+    out = [points[0]]
+    total = sum(math.dist(a, b) for a, b in zip(points, points[1:])) or 1.0
+    for a, b in zip(points, points[1:]):
+        length = math.dist(a, b)
+        n = max(1, math.ceil(length / max_gap),
+                math.ceil(min_steps * length / total))
+        for i in range(1, n + 1):
+            t = i / n
+            p = (round(a[0] + (b[0] - a[0]) * t), round(a[1] + (b[1] - a[1]) * t))
+            if p != out[-1]:
+                out.append(p)
+    return out
+
+
+def catmull_rom(points: list[tuple[int, int]], per_segment: int = 8) -> list[tuple[int, int]]:
+    """A smooth curve through every point (centripetal-free uniform spline)."""
+    if len(points) < 3:
+        return list(points)
+    pts = [points[0]] + list(points) + [points[-1]]
+    out = [points[0]]
+    for i in range(1, len(pts) - 2):
+        p0, p1, p2, p3 = pts[i - 1], pts[i], pts[i + 1], pts[i + 2]
+        for s in range(1, per_segment + 1):
+            t = s / per_segment
+            t2, t3 = t * t, t * t * t
+            x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t
+                       + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+                       + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+            y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t
+                       + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+                       + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+            p = (round(x), round(y))
+            if p != out[-1]:
+                out.append(p)
+    return out
+
+
+def path(points: list[tuple[int, int]], button: str = "left",
+         duration: float | None = None, min_steps: int = DRAG_STEPS,
+         smooth: bool = False) -> int:
+    """Press at the first point, move through the rest, release at the last.
+
+    One stroke: a line, a curve, a freehand shape, a signature. Motion events
+    are spaced at most 12 px apart so a paint program joins them into a
+    smooth line. duration spreads the motion over that many seconds
+    (default: PATH_MS_PER_EVENT per event, at least PATH_MIN_MS). Returns
+    the number of motion events sent.
+    """
+    if not points:
+        raise InputError("A path needs at least one point.")
+    pts = [(int(x), int(y)) for x, y in points]
+    if smooth:
+        pts = catmull_rom(pts)
+    route = _interpolate(pts, min_steps, 12.0) if len(pts) > 1 else pts
+    if duration is None:
+        duration = max(PATH_MIN_MS, PATH_MS_PER_EVENT * len(route)) / 1000.0
+    pause = max(0.0, float(duration)) / max(1, len(route) - 1)
     backend = get_backend()
-    backend.move(from_x, from_y)
-    time.sleep(0.08)
+    backend.move(*route[0])
+    time.sleep(EDGE_PAUSE)
     backend.button(button, True)
-    time.sleep(0.08)
-    for i in range(1, steps + 1):
-        t = i / steps
-        backend.move(
-            round(from_x + (to_x - from_x) * t),
-            round(from_y + (to_y - from_y) * t),
-        )
-        time.sleep(0.012)
-    time.sleep(0.08)
-    backend.button(button, False)
+    time.sleep(EDGE_PAUSE)
+    try:
+        for p in route[1:]:
+            backend.move(*p)
+            if pause:
+                time.sleep(pause)
+        time.sleep(EDGE_PAUSE)
+    finally:
+        backend.button(button, False)
+    return len(route) - 1
+
+
+def pointer_button(x: int | None, y: int | None, button: str, pressed: bool) -> None:
+    """Press or release a button, after moving to (x, y) when given."""
+    backend = get_backend()
+    if x is not None and y is not None:
+        backend.move(int(x), int(y))
+        time.sleep(EDGE_PAUSE)
+    backend.button(button, pressed)
 
 
 def scroll(x: int | None = None, y: int | None = None,
