@@ -294,7 +294,63 @@ python3 scripts/test-gnome-messaging.py
 | `list_applications` | Installed desktop applications, filterable by `query` |
 | `launch_application` | Start an app, or open a file or URL |
 | `notify` | Show a desktop notification |
-| `wait` | Pause while the desktop settles |
+| `wait` | Pause for a fixed time |
+| `wait_for` | Wait on the machine until the screen settles or changes, or a window appears, disappears, or gains focus |
+| `batch` | Run several actions in one call, with one screenshot at the end |
+
+### Fewer round trips
+
+Most of the time in a computer-use loop is spent waiting on the model, not
+on the desktop. The server tries to make each call carry as much as it can:
+
+- **State comes back with every action.** Input tools report which window has
+  focus, whether that changed, and any dialog or window that appeared or
+  closed - enough to confirm an action from text. `screenshot_after` is
+  `monitor` (default), `window` (just the window acted on), `desktop`, or
+  `none`; `none` plus the state report is the cheapest way to verify.
+- **Clicks cannot silently land on the wrong window.** `list_windows` reports a
+  real `stack_index` (front first), click results name the window that was
+  actually under the pointer (and what covers it), and every
+  click/move/drag/scroll/type/keys takes `window` (raise it first, refuse if it
+  still is not on top) or `expect_window` (refuse unless it already is). A
+  modal dialog over the target is called out. Refusals say nothing was clicked.
+- **`batch`** runs a list of steps (`click`, `move`, `drag`, `scroll`, `type`,
+  `keys`, `wait`, `wait_for`, `focus_window`, `click_element`, `assert`,
+  `if_window`) and stops at the first failure, reporting per-step time.
+  `assert {focused | window_exists | window_gone}` fails fast; `if_window
+  {value, condition, then, else}` branches on a window being there.
+- **`list_elements` / `click_element`** use the accessibility tree (AT-SPI) to
+  list controls with role, name, state and desktop-coordinate bounds, and to
+  activate one by name. Needs `python3-gi` and the AT-SPI bus; unsupported
+  apps fall back to coordinates.
+- **`wait_for screen_stable`** waits for a quiet period (`quiet_ms`, 150-2000,
+  default 300), optionally scoped to a `window` or `region`. With the v4 helper
+  it listens to the compositor's repaint signals instead of comparing
+  screenshots, so `[3 moves, wait_for stable]` takes about 0.4 s.
+- **`launch_application`** waits for a window and says what opened: which window
+  is in front, whether it is a blank document or an existing file, and with
+  `new_document: true` sends Ctrl+N if it was not blank.
+- Unsaved changes show up as `unsaved: true` in `list_windows` (and
+  `check_unsaved` looks inside the window for the editor's modified marker).
+- Every screenshot reports how long capture and encoding took.
+
+### Faster capture on GNOME
+
+Version 4 of the helper extension shrinks the capture on the GPU inside the
+Shell before reading it back, so cost follows the size of the image sent
+rather than of the desktop. On a two-monitor rig (4480x1440) a full-desktop
+screenshot went from ~890 ms to ~65 ms and a monitor from ~360-650 ms to
+80-100 ms. Used only when no monitor is fractionally scaled; otherwise (or on
+an older helper) the previous path runs unchanged. Reinstall with
+`scripts/install-gnome-extension.sh` and log out and back in to pick it up.
+`get_desktop_info` reports `helper_methods`, `helper_up_to_date`, and
+`scaled_capture`.
+
+### Tests and benchmarks
+
+`python3 -m unittest discover -s tests -t .` runs the desktop-free unit tests.
+`python3 scripts/benchmark.py` times captures on the live desktop (read-only);
+`--input` adds batch timings and moves the real mouse.
 
 ### Coordinates
 
@@ -333,6 +389,8 @@ when running the server directly:
 | Maximum screenshot dimension | `LCU_MAX_IMAGE_DIM` | `1400` | Lower costs fewer tokens; higher keeps small text legible |
 | Maximum screenshot pixels | `LCU_MAX_IMAGE_PIXELS` | `800000` | Second cap, applied with the dimension limit; keeps cost independent of aspect ratio |
 | Input backend | `LCU_INPUT_BACKEND` | `auto` | `auto`, `uinput`, `ydotool`, or `xdotool` |
+| Settle time before an action's screenshot | `LCU_SETTLE_MS` | `250` | Environment variable only |
+| Quiet time that counts as a settled screen | `LCU_STABLE_MS` | `400` | Environment variable only |
 
 ## Troubleshooting
 

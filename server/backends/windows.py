@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 import shutil
 
+import windowstate
+from . import gnome_helper
 from . import kwin
 from . import wayland_toplevel as wlt
 from platform_detect import (
@@ -30,34 +32,23 @@ class WindowError(RuntimeError):
     pass
 
 
-GNOME_BUS = ("org.gnome.Shell", "/com/anthropic/ClaudeComputerUse",
-             "com.anthropic.ClaudeComputerUse")
-
-
 # --------------------------------------------------------------- GNOME Wayland
 
 
-def _gnome_call(method: str, *args: str) -> str:
-    dest, path, iface = GNOME_BUS
-    proc = run([
-        "gdbus", "call", "--session", "--dest", dest,
-        "--object-path", path, "--method", f"{iface}.{method}", *args,
-    ], timeout=15)
-    if proc.returncode != 0:
-        raise WindowError(
-            "GNOME helper extension call failed: "
-            + proc.stderr.decode("utf-8", "replace").strip()
-        )
-    out = proc.stdout.decode("utf-8", "replace").strip()
-    # gdbus wraps a single string return as ('...',)
-    if out.startswith("('") and out.endswith("',)"):
-        body = out[2:-3]
-        return body.encode().decode("unicode_escape")
-    return out
+def _gnome_call(method: str, *args: str) -> None:
+    """Invoke a helper method that takes string arguments and returns nothing."""
+    try:
+        gnome_helper.call(method, f"({'s' * len(args)})" if args else None,
+                          tuple(args), "()")
+    except gnome_helper.HelperError as exc:
+        raise WindowError(str(exc)) from exc
 
 
 def _gnome_list() -> list[dict]:
-    return json.loads(_gnome_call("ListWindows") or "[]")
+    try:
+        return gnome_helper.call_json("ListWindows") or []
+    except gnome_helper.HelperError as exc:
+        raise WindowError(str(exc)) from exc
 
 
 # -------------------------------------------------------------------- X11
@@ -72,6 +63,7 @@ def _x11_list() -> list[dict]:
         raise WindowError(proc.stderr.decode("utf-8", "replace").strip())
 
     active = _x11_active_id()
+    stacking = _x11_stacking()
     windows = []
     for line in proc.stdout.decode("utf-8", "replace").splitlines():
         parts = line.split(None, 8)
@@ -88,8 +80,28 @@ def _x11_list() -> list[dict]:
             "workspace": int(desk) if desk.lstrip("-").isdigit() else None,
             "x": int(x), "y": int(y), "width": int(w), "height": int(h),
             "focused": wid.lower() == (active or "").lower(),
+            "stack_index": stacking.get(_x11_key(wid), -1),
         })
     return windows
+
+
+def _x11_key(wid: str) -> int:
+    try:
+        return int(wid, 16)
+    except ValueError:
+        return -1
+
+
+def _x11_stacking() -> dict[int, int]:
+    """{window id: position}, bottom of the stack first, from the EWMH list."""
+    if not has("xprop"):
+        return {}
+    proc = run(["xprop", "-root", "_NET_CLIENT_LIST_STACKING"], timeout=5)
+    if proc.returncode != 0:
+        return {}
+    ids = [_x11_key(tok) for tok in
+           proc.stdout.decode("utf-8", "replace").partition("#")[2].replace(",", " ").split()]
+    return {wid: i for i, wid in enumerate(ids) if wid >= 0}
 
 
 def _x11_active_id() -> str | None:
@@ -302,22 +314,27 @@ def _unsupported_message() -> str:
 
 
 def list_windows() -> list[dict]:
+    """Open windows. Each carries stack_index, higher meaning nearer the top
+    (-1 when the backend cannot say) - the one fact needed to know which of
+    several overlapping windows a click reaches."""
     backend = _backend()
     if backend == "x11":
-        return _x11_list()
-    if backend == "gnome":
-        return _gnome_list()
-    if backend == "sway":
-        return _sway_list()
-    if backend == "hyprland":
-        return _hypr_list()
-    if backend == "kwin":
-        return _kwin_call(kwin.list_windows)
-    if backend == "foreign-toplevel":
-        return _wlt_call(wlt.list_windows)
-    if backend == "kdotool":
-        return _kdotool_list()
-    raise WindowError(_unsupported_message())
+        found = _x11_list()
+    elif backend == "gnome":
+        found = _gnome_list()
+    elif backend == "sway":
+        found = _sway_list()
+    elif backend == "hyprland":
+        found = _hypr_list()
+    elif backend == "kwin":
+        found = _kwin_call(kwin.list_windows)
+    elif backend == "foreign-toplevel":
+        found = _wlt_call(wlt.list_windows)
+    elif backend == "kdotool":
+        found = _kdotool_list()
+    else:
+        raise WindowError(_unsupported_message())
+    return [windowstate.annotate(win) for win in found]
 
 
 def find_window(query: str) -> dict:
@@ -344,8 +361,8 @@ def find_window(query: str) -> dict:
     raise WindowError(f"{query!r} matches multiple windows: {titles}")
 
 
-def activate(query: str) -> str:
-    win = find_window(query)
+def activate_window(win: dict) -> None:
+    """Focus and raise a window already resolved from list_windows."""
     backend = _backend()
     _require_control(backend)
     wid = str(win["id"])
@@ -367,7 +384,21 @@ def activate(query: str) -> str:
         _require_ok(run(["kdotool", "windowactivate", wid], timeout=10), "kdotool activate")
     else:
         raise WindowError(_unsupported_message())
-    return f"Activated window: {win.get('title') or wid}"
+
+
+def activate(query: str) -> str:
+    win = find_window(query)
+    activate_window(win)
+    return f"Activated window: {win.get('title') or win['id']}"
+
+
+def fast_listing() -> bool:
+    """True when listing windows is cheap enough to do around every click.
+
+    On GNOME it is one call over a connection that stays open; every other
+    backend starts a process or runs a compositor script per listing.
+    """
+    return _backend() == "gnome"
 
 
 def close(query: str) -> str:
@@ -450,7 +481,11 @@ def move_resize(query: str, x: int, y: int, width: int, height: int) -> str:
     wid = str(win["id"])
 
     if backend == "gnome":
-        _gnome_call("MoveResizeWindow", wid, str(x), str(y), str(width), str(height))
+        try:
+            gnome_helper.call("MoveResizeWindow", "(siiii)",
+                              (wid, int(x), int(y), int(width), int(height)), "()")
+        except gnome_helper.HelperError as exc:
+            raise WindowError(str(exc)) from exc
     elif backend == "kwin":
         _kwin_call(kwin.move_resize, wid, x, y, width, height)
     elif backend == "x11":

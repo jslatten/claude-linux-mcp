@@ -15,9 +15,10 @@ import subprocess
 import tempfile
 import uuid
 
+from . import gnome_helper
 from platform_detect import (
     GNOME, KDE, WAYLAND, WLROOTS, X11,
-    desktop, has, run, session_type,
+    desktop, gnome_helper_screenshot, has, run, session_type,
 )
 
 try:  # Pillow is optional; ImageMagick/ffmpeg cover the same ground.
@@ -219,6 +220,108 @@ def _portal_capture(dest: str, timeout: float) -> str:
     return _portal_capture_gi(dest, timeout)
 
 
+# ------------------------------------------------------- GNOME helper (fast)
+
+def _helper_call_screenshot(box, timeout: float) -> str:
+    x, y, w, h = box if box else (0, 0, 0, 0)
+    try:
+        (path,) = gnome_helper.call(
+            "Screenshot", "(iiiib)", (int(x), int(y), int(w), int(h), False),
+            "(s)", timeout)
+    except gnome_helper.HelperError as exc:
+        raise CaptureError(str(exc)) from exc
+    return path
+
+
+_scaled_state: dict = {}
+
+
+def invalidate() -> None:
+    _scaled_state.clear()
+
+
+def scaled_available(desktop_size: tuple[int, int]) -> bool:
+    """Can the helper hand back an already-downscaled capture?
+
+    Two conditions beyond the helper having the method. The area is given to
+    the Shell in stage coordinates, which equal framebuffer pixels only when
+    nothing is fractionally scaled - otherwise the image would not line up with
+    the pixel grid everything else here uses. And a failure once is taken as a
+    failure for good: retrying a broken path on every screenshot would just add
+    its latency to the fallback.
+    """
+    if "ok" in _scaled_state:
+        return _scaled_state["ok"]
+    ok = False
+    try:
+        order = backend_order()
+        if (order and order[0][0] == "gnome-helper" and gnome_helper.have_gi()
+                and gnome_helper.supports("ScreenshotScaled")):
+            mons = gnome_helper.call_json("GetMonitors") or []
+            width = max((m["x"] + m["width"] for m in mons), default=0)
+            height = max((m["y"] + m["height"] for m in mons), default=0)
+            ok = (bool(mons) and all(m.get("scale", 1) == 1 for m in mons)
+                  and (width, height) == tuple(desktop_size))
+    except Exception:  # noqa: BLE001 - any doubt means the proven path
+        ok = False
+    _scaled_state["ok"] = ok
+    return ok
+
+
+def capture_scaled(box: tuple[int, int, int, int] | None, out_width: int,
+                   desktop_size: tuple[int, int],
+                   timeout: float = 30.0) -> tuple[str, int, int] | None:
+    """Capture box shrunk to out_width pixels wide, or None to use capture().
+
+    Returns (path, image_width, image_height). The Shell shrinks the area
+    before reading it back, so only the pixels that will be sent are ever
+    read or encoded.
+    """
+    if not scaled_available(desktop_size):
+        return None
+    x, y, w, h = box if box else (0, 0, 0, 0)
+    try:
+        path, iw, ih = gnome_helper.call(
+            "ScreenshotScaled", "(iiiii)",
+            (int(x), int(y), int(w), int(h), int(out_width)), "(sii)", timeout)
+    except gnome_helper.HelperError:
+        _scaled_state["ok"] = False
+        return None
+    if not os.path.exists(path):
+        _scaled_state["ok"] = False
+        return None
+    dest = _tmp_png()
+    try:
+        shutil.move(path, dest)
+    except OSError:
+        shutil.copy2(path, dest)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return dest, iw, ih
+
+
+def _gnome_helper_capture(dest: str, timeout: float, box=None) -> str:
+    """Capture inside GNOME Shell through the bundled helper extension.
+
+    No portal request, no file in ~/Pictures, and with a box the Shell encodes
+    only that area instead of the whole desktop.
+    """
+    src = _helper_call_screenshot(box, timeout)
+    if not os.path.exists(src):
+        raise CaptureError(f"GNOME helper reported {src} but the file does not exist.")
+    try:
+        shutil.move(src, dest)
+    except OSError:
+        shutil.copy2(src, dest)
+        try:
+            os.unlink(src)
+        except OSError:
+            pass
+    return dest
+
+
 # ------------------------------------------------------------ other backends
 
 
@@ -290,6 +393,8 @@ def backend_order() -> list[tuple[str, callable]]:
     if st == WAYLAND:
         if de == WLROOTS and has("grim"):
             order.append(("grim", _grim_capture))
+        if de == GNOME and gnome_helper_screenshot():
+            order.append(("gnome-helper", _gnome_helper_capture))
         order.append(("portal", _portal_capture))
         if de == GNOME and has("gdbus"):
             order.append(("gnome-shell", _gnome_shell_capture))
@@ -326,6 +431,27 @@ def capture_full(timeout: float = 30.0) -> tuple[str, str]:
     raise CaptureError(
         "All screen capture backends failed:\n  " + "\n  ".join(errors)
     )
+
+
+def capture(box: tuple[int, int, int, int] | None = None,
+            timeout: float = 30.0) -> tuple[str, str, bool]:
+    """Capture the desktop, or just box when the backend can do that natively.
+
+    Returns (path, backend_name, cropped). cropped is False when the image is
+    the whole desktop and the caller still has to cut box out of it.
+    """
+    if box is not None:
+        order = backend_order()
+        if order and order[0][0] == "gnome-helper":
+            dest = _tmp_png()
+            try:
+                _gnome_helper_capture(dest, timeout, box)
+                if os.path.exists(dest) and os.path.getsize(dest) > 0:
+                    return dest, "gnome-helper", True
+            except Exception:  # noqa: BLE001 - fall back to full capture
+                cleanup(dest)
+    path, name = capture_full(timeout)
+    return path, name, False
 
 
 def crop(path: str, box: tuple[int, int, int, int]) -> str:
@@ -371,7 +497,10 @@ def resize_to_max(path: str, max_dim: int) -> tuple[str, float]:
 
     if _HAS_PIL:
         with Image.open(path) as img:
-            img.resize((new_w, new_h), Image.LANCZOS).save(dest)
+            #: Bilinear is half the cost of Lanczos at these ratios and text stays
+            #: readable; PNG level 1 is ~35% faster to write for a ~15% bigger file.
+            img.convert("RGB").resize((new_w, new_h), Image.BILINEAR).save(
+                dest, format="PNG", compress_level=1)
         return dest, scale
 
     if has("magick") or has("convert"):
