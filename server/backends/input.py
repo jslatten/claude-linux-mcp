@@ -395,7 +395,7 @@ def type_text(text: str, delay: float = 0.012) -> str:
             backend.key_down(keymap.KEY_LEFTSHIFT)
             time.sleep(0.006)
         backend.key_down(code)
-        time.sleep(0.008)
+        time.sleep(0.005)
         backend.key_up(code)
         if needs_shift:
             time.sleep(0.006)

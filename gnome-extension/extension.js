@@ -11,9 +11,19 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import Clutter from 'gi://Clutter';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+
+// Mtk arrived in GNOME 46; older Shells use Meta.Rectangle. Loaded dynamically
+// so one file still loads on 45.
+let Mtk = null;
+try {
+    Mtk = (await import('gi://Mtk')).default;
+} catch (_e) {
+    Mtk = null;
+}
 
 const DBUS_PATH = '/com/anthropic/ClaudeComputerUse';
 
@@ -50,6 +60,23 @@ const DBUS_INTERFACE = `
     <method name="GetMonitors">
       <arg type="s" direction="out" name="monitors_json"/>
     </method>
+    <method name="ScreenshotScaled">
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="i" direction="in" name="width"/>
+      <arg type="i" direction="in" name="height"/>
+      <arg type="i" direction="in" name="out_width"/>
+      <arg type="s" direction="out" name="path"/>
+      <arg type="i" direction="out" name="image_width"/>
+      <arg type="i" direction="out" name="image_height"/>
+    </method>
+    <method name="WaitStable">
+      <arg type="s" direction="in" name="window_id"/>
+      <arg type="i" direction="in" name="quiet_ms"/>
+      <arg type="i" direction="in" name="timeout_ms"/>
+      <arg type="b" direction="out" name="stable"/>
+      <arg type="i" direction="out" name="elapsed_ms"/>
+    </method>
     <method name="Screenshot">
       <arg type="i" direction="in" name="x"/>
       <arg type="i" direction="in" name="y"/>
@@ -63,11 +90,17 @@ const DBUS_INTERFACE = `
 
 export default class ClaudeComputerUseExtension extends Extension {
     enable() {
+        this._waits = new Set();
         this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_INTERFACE, this);
         this._dbus.export(Gio.DBus.session, DBUS_PATH);
     }
 
     disable() {
+        // Abandon any wait still running so no signal handler or timer
+        // outlives the extension.
+        for (const cancel of [...(this._waits ?? [])])
+            cancel();
+        this._waits = null;
         this._dbus?.unexport();
         this._dbus = null;
     }
@@ -107,6 +140,34 @@ export default class ClaudeComputerUseExtension extends Extension {
         }
     }
 
+    // Windows a user could see and click: ordinary windows plus dialogs. Menus,
+    // tooltips, docks and the like are left out - they are transient chrome, not
+    // something an agent addresses by name.
+    _isListed(win) {
+        const type = win.get_window_type();
+        return type === Meta.WindowType.NORMAL ||
+            type === Meta.WindowType.DIALOG ||
+            type === Meta.WindowType.MODAL_DIALOG;
+    }
+
+    // Stacking order, bottom to top, as {window id -> index}. Mutter keeps the
+    // compositor's window list in stacking order, which is the fallback when
+    // the display call is not available in this Shell version.
+    _stackIndexes() {
+        const all = this._windows();
+        let ordered = null;
+        try {
+            ordered = global.display.sort_windows_by_stacking(all);
+        } catch (_e) {
+            ordered = null;
+        }
+        if (!ordered)
+            ordered = all;
+        const index = new Map();
+        ordered.forEach((win, i) => index.set(win.get_id(), i));
+        return index;
+    }
+
     _find(id) {
         const numeric = Number(id);
         const win = this._windows().find(w => w.get_id() === numeric);
@@ -115,13 +176,26 @@ export default class ClaudeComputerUseExtension extends Extension {
         return win;
     }
 
-    _describe(win) {
+    _describe(win, stack = null) {
         const rect = win.get_frame_rect();
         let workspace = -1;
         try {
             workspace = win.get_workspace()?.index() ?? -1;
         } catch (_e) {
             workspace = -1;
+        }
+        let parent = null;
+        try {
+            parent = win.get_transient_for();
+        } catch (_e) {
+            parent = null;
+        }
+        let here = true;
+        try {
+            const active = global.workspace_manager.get_active_workspace();
+            here = win.located_on_workspace(active);
+        } catch (_e) {
+            here = true;
         }
         return {
             id: String(win.get_id()),
@@ -139,21 +213,28 @@ export default class ClaudeComputerUseExtension extends Extension {
             maximized: this._isMaximized(win),
             fullscreen: win.is_fullscreen(),
             window_type: win.get_window_type(),
+            // Higher is nearer the top of the stack, so of two windows that
+            // both contain a point, the larger index is the one a click reaches.
+            stack_index: stack ? (stack.get(win.get_id()) ?? -1) : -1,
+            transient_for: parent ? String(parent.get_id()) : null,
+            on_active_workspace: here,
         };
     }
 
     // --------------------------------------------------------------- methods
 
     ListWindows() {
+        const stack = this._stackIndexes();
         const windows = this._windows()
-            .filter(win => win.get_window_type() === Meta.WindowType.NORMAL)
-            .map(win => this._describe(win));
+            .filter(win => this._isListed(win))
+            .map(win => this._describe(win, stack));
         return JSON.stringify(windows);
     }
 
     GetFocusedWindow() {
         const win = this._windows().find(w => w.has_focus());
-        return JSON.stringify(win ? this._describe(win) : null);
+        return JSON.stringify(
+            win ? this._describe(win, this._stackIndexes()) : null);
     }
 
     ActivateWindow(id) {
@@ -256,6 +337,177 @@ export default class ClaudeComputerUseExtension extends Extension {
         } else {
             shooter.screenshot(includeCursor, stream,
                 (obj, res) => done(obj, res, 'screenshot_finish'));
+        }
+    }
+
+    // Block until the compositor has seen no repaint of the target for
+    // quiet_ms, or timeout_ms passes. No pixels are read, so unlike diffing
+    // screenshots this costs nothing per poll and cannot be fooled by how
+    // small a change is - only by whether anything was drawn.
+    //
+    // With a window id the target is that window's whole application (every
+    // window sharing its pid, including dialogs that appear while waiting),
+    // so a ticking clock in some other program cannot keep resetting it. An
+    // empty id watches every paint of the stage.
+    //
+    // Returns (stable, elapsed_ms).
+    WaitStableAsync(params, invocation) {
+        const [windowId, quietMs, timeoutMs] = params;
+        const quiet = Math.max(20, quietMs) * 1000;
+        const timeout = Math.max(quietMs, timeoutMs) * 1000;
+        const start = GLib.get_monotonic_time();
+        let last = start;
+        let source = 0;
+        const handlers = [];
+
+        const touch = () => {
+            last = GLib.get_monotonic_time();
+        };
+        const watch = (obj, signal) => {
+            handlers.push([obj, obj.connect(signal, touch)]);
+        };
+        const cancel = () => {
+            if (source) {
+                GLib.source_remove(source);
+                source = 0;
+            }
+            for (const [obj, id] of handlers.splice(0)) {
+                try {
+                    obj.disconnect(id);
+                } catch (_e) {
+                    // The object was destroyed along with its handlers.
+                }
+            }
+            this._waits?.delete(cancel);
+        };
+        this._waits?.add(cancel);
+
+        try {
+            if (windowId) {
+                const win = this._find(windowId);
+                const pid = win.get_pid();
+                const sameApp = w => w && (pid > 0 ? w.get_pid() === pid : w === win);
+                this._windowActors()
+                    .filter(actor => sameApp(actor.meta_window))
+                    .forEach(actor => watch(actor, 'damaged'));
+                // A window of the same app appearing or going away is activity
+                // even before it has painted anything.
+                const wm = global.window_manager;
+                handlers.push([wm, wm.connect('map', (_wm, actor) => {
+                    if (!sameApp(actor.meta_window))
+                        return;
+                    touch();
+                    watch(actor, 'damaged');
+                })]);
+                handlers.push([wm, wm.connect('destroy', (_wm, actor) => {
+                    if (sameApp(actor.meta_window))
+                        touch();
+                })]);
+            } else {
+                watch(global.stage, 'after-paint');
+            }
+        } catch (e) {
+            cancel();
+            invocation.return_dbus_error(
+                'com.anthropic.ClaudeComputerUse.Error', String(e));
+            return;
+        }
+
+        source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 15, () => {
+            const now = GLib.get_monotonic_time();
+            const stable = now - last >= quiet;
+            if (!stable && now - start < timeout)
+                return GLib.SOURCE_CONTINUE;
+            source = 0;
+            cancel();
+            invocation.return_value(new GLib.Variant('(bi)',
+                [stable, Math.round((now - start) / 1000)]));
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // Capture, shrunk on the GPU before it is ever read back.
+    //
+    // ScreenshotAsync above reads the framebuffer at full resolution and
+    // PNG-encodes every pixel, and the server then throws most of them away to
+    // fit the image into the model's size limits. Encoding is the expensive part
+    // and it scales with how busy the picture is, not with its size: on a
+    // two-monitor desktop it was the difference between 90 ms for a quiet
+    // monitor and 450 ms for the same pixels with a terminal on them. Here the
+    // compositor paints the area into an offscreen texture already at the
+    // target size, so only that many pixels are read and encoded.
+    //
+    // out_width is the width of the image wanted; it is never enlarged, and 0
+    // means full size. width and height of 0 mean the whole desktop. The caller
+    // must only use this where stage coordinates are framebuffer pixels (no
+    // fractional scaling), because the area is given in stage coordinates.
+    ScreenshotScaledAsync(params, invocation) {
+        const [x, y, width, height, outWidth] = params;
+        const fail = e => invocation.return_dbus_error(
+            'com.anthropic.ClaudeComputerUse.Error', String(e));
+
+        let stream = null;
+        let path = null;
+        try {
+            const stage = global.stage;
+            const w = width > 0 ? width : stage.width;
+            const h = height > 0 ? height : stage.height;
+            const scale = outWidth > 0 ? Math.min(1, outWidth / w) : 1;
+
+            const rect = Mtk ? new Mtk.Rectangle({x, y, width: w, height: h})
+                : new Meta.Rectangle({x, y, width: w, height: h});
+            let content;
+            try {
+                // GNOME 49 added a colour-state argument.
+                content = stage.paint_to_content(
+                    rect, scale, stage.get_color_state(),
+                    Clutter.PaintFlag.NO_CURSORS);
+            } catch (e) {
+                if (!(e instanceof TypeError))
+                    throw e;
+                content = stage.paint_to_content(
+                    rect, scale, Clutter.PaintFlag.NO_CURSORS);
+            }
+            const texture = content.get_texture();
+            const imageWidth = texture.get_width();
+            const imageHeight = texture.get_height();
+
+            const dir = GLib.build_filenamev(
+                [GLib.get_user_runtime_dir(), 'claude-computer-use']);
+            GLib.mkdir_with_parents(dir, 0o700);
+            path = GLib.build_filenamev(
+                [dir, `capture-${GLib.uuid_string_random()}.png`]);
+            stream = Gio.File.new_for_path(path).replace(
+                null, false, Gio.FileCreateFlags.PRIVATE, null);
+
+            // Encodes the texture to PNG into the stream, off the main thread.
+            Shell.Screenshot.composite_to_stream(
+                texture, 0, 0, imageWidth, imageHeight, 1.0, null, 0, 0, 1.0,
+                stream, (_obj, res) => {
+                    try {
+                        Shell.Screenshot.composite_to_stream_finish(res);
+                        stream.close(null);
+                        invocation.return_value(new GLib.Variant(
+                            '(sii)', [path, imageWidth, imageHeight]));
+                    } catch (e) {
+                        try {
+                            stream.close(null);
+                            Gio.File.new_for_path(path).delete(null);
+                        } catch (_e) {
+                            // Nothing more to clean up.
+                        }
+                        fail(e);
+                    }
+                });
+        } catch (e) {
+            try {
+                stream?.close(null);
+                if (path)
+                    Gio.File.new_for_path(path).delete(null);
+            } catch (_e) {
+                // Nothing more to clean up.
+            }
+            fail(e);
         }
     }
 

@@ -24,11 +24,13 @@ _ENV_REPORT = session_env.bootstrap()
 import geometry  # noqa: E402
 import platform_detect  # noqa: E402
 import provision  # noqa: E402
-from backends import apps, clipboard, input as input_backend, notify, screenshot, windows  # noqa: E402
+import stability  # noqa: E402
+import windowstate  # noqa: E402
+from backends import gnome_helper, apps, atspi, clipboard, input as input_backend, notify, screenshot, windows  # noqa: E402
 from backends import keymap  # noqa: E402
 from mcp_server import MCPServer, ToolError, log  # noqa: E402
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 # ------------------------------------------------------------------- settings
 
@@ -81,11 +83,17 @@ Controls the user's Linux desktop: screenshots, mouse, keyboard, windows, \
 clipboard, and applications.
 
 Every input tool returns a screenshot of the affected monitor after it acts, \
-so do not call screenshot separately to confirm a result; take one only when \
-you have no recent view of the screen. To do several things in a row, send \
-them as one 'batch' call, and use 'wait_for' (or a wait_for step inside a \
-batch) instead of sleeping and re-checking while something loads. Set \
-screenshot_after to 'none' on steps whose result you do not need to see. \
+plus a short text report of window state: which window has focus, whether \
+that changed, and any dialog or window that opened or closed - so a result \
+can usually be confirmed from the text alone. Do not call screenshot \
+separately to confirm a result; take one only when you have no recent view of \
+the screen. To do several things in a row, send them as one 'batch' call, and \
+use 'wait_for' (or a wait_for step inside a batch) instead of sleeping and \
+re-checking while something loads. Guard batches with the 'window' or \
+'expect_window' field on a step (or an 'assert' step) so a window that is \
+covered or has lost focus stops the batch instead of receiving the clicks and \
+keystrokes. Set screenshot_after to 'none' on steps whose result you do not \
+need to see, or 'window' for just the focused window. \
 Coordinates are in desktop pixels with \
 (0,0) at the top-left of the full multi-monitor desktop; screenshots are \
 downscaled for transmission but the coordinates you pass are always in the \
@@ -105,16 +113,41 @@ server = MCPServer("linux-computer-use", VERSION, INSTRUCTIONS)
 #: most of the time in a computer-use loop goes.
 SHOT_PROPS = {
     "screenshot_after": {
-        "type": "string", "enum": ["monitor", "desktop", "none"],
+        "type": "string", "enum": ["monitor", "window", "desktop", "none"],
         "default": "monitor",
         "description": "Return a screenshot after acting, so no separate "
                        "screenshot call is needed. 'monitor' captures the "
-                       "monitor the action happened on; 'none' skips it.",
+                       "monitor the action happened on; 'window' just the "
+                       "focused window (smaller and easier to read); 'none' "
+                       "skips it - the text report of focus and window "
+                       "changes is still returned.",
     },
     "settle_ms": {
         "type": "integer", "minimum": 0, "maximum": 5000,
         "description": "Wait this long before that screenshot so the UI can "
                        "repaint. Defaults to the configured settle time (250).",
+    },
+}
+
+#: Added to every tool that clicks or types. Without them an action goes to
+#: whatever happens to be under the pointer or focused, which is how seven
+#: clicks meant for a calculator landed on the maximised window covering it.
+GUARD_PROPS = {
+    "window": {
+        "type": "string",
+        "description": "Window (title substring, app name, or id) this action "
+                       "is meant for. It is focused and raised first, and the "
+                       "action is refused - with nothing clicked or typed - if "
+                       "it is still not the window the action would reach "
+                       "(covered by another, blocked by a modal dialog, or the "
+                       "point is outside it).",
+    },
+    "expect_window": {
+        "type": "string",
+        "description": "Like 'window' but without moving anything: refuse the "
+                       "action unless the topmost window at the point (the "
+                       "focused window, for typing and keys) matches this "
+                       "title substring, app name, or id.",
     },
 }
 
@@ -176,18 +209,30 @@ def _fit_scale(width: int, height: int) -> float:
     return min(1.0, by_dim, by_area)
 
 
-def _image_content(path: str, origin: tuple[int, int] = (0, 0)) -> list[dict]:
-    """Downscale, encode, and clean up a capture.
+def _image_content(path: str, origin: tuple[int, int] = (0, 0),
+                   src: tuple[int, int] | None = None) -> list[dict]:
+    """Downscale (if needed), encode, and clean up a capture.
 
     origin is this image's top-left in desktop coordinates. It is not
     cosmetic: a crop of the right-hand monitor starts at desktop x=2208, and
     a note that omits the offset leaves every coordinate read off the image
     wrong by that much, in a way that looks like a mis-aimed click rather
     than a bad conversion.
+
+    src is the size, in desktop pixels, of the area the image shows, passed
+    when the capture was already shrunk by the compositor; the image is then
+    sent as it is.
     """
-    src_w, src_h = screenshot.image_size(path)
-    target_dim = max(1, round(max(src_w, src_h) * _fit_scale(src_w, src_h)))
-    scaled, factor = screenshot.resize_to_max(path, target_dim)
+    if src is None:
+        src_w, src_h = screenshot.image_size(path)
+        target_dim = max(1, round(max(src_w, src_h) * _fit_scale(src_w, src_h)))
+        scaled, factor = screenshot.resize_to_max(path, target_dim)
+    else:
+        src_w, src_h = src
+        scaled = path
+        factor = screenshot.image_size(path)[0] / max(1, src_w)
+        if factor > 0.995:
+            factor = 1.0
     data = screenshot.encode_base64(scaled)
     width, height = screenshot.image_size(scaled)
     desk = geometry.get_desktop()
@@ -263,86 +308,54 @@ def tool_screenshot(monitor: str | None = None, region: dict | None = None):
         box = (match.x, match.y, match.width, match.height)
 
     t0 = time.monotonic()
-    path, backend, cropped = screenshot.capture(box)
-    t_capture = time.monotonic() - t0
+    desk = geometry.get_desktop()
+    if box:
+        clipped = stability.clip(box)
+        if clipped is None:
+            raise ToolError(f"The area {box} is outside the {desk.width}x"
+                            f"{desk.height} desktop (or under 8 pixels across).")
+        box = clipped
+    area = box or (0, 0, desk.width, desk.height)
+    origin = (area[0], area[1]) if box else (0, 0)
 
-    origin = (0, 0)
-    if box and cropped:
-        origin = (box[0], box[1])
-    elif box:
-        try:
-            crop_path = screenshot.crop(path, box)
-        except Exception as exc:  # noqa: BLE001
+    #: Preferred: the compositor shrinks the area before reading it back, so
+    #: the cost follows the size of the image sent, not of the screen.
+    fast = screenshot.capture_scaled(
+        box, round(area[2] * _fit_scale(area[2], area[3])),
+        (desk.width, desk.height))
+    if fast is not None:
+        path, _iw, _ih = fast
+        backend, cropped = "gnome-helper (scaled)", True
+        t_capture = time.monotonic() - t0
+        t1 = time.monotonic()
+        content = _image_content(path, origin, src=(area[2], area[3]))
+    else:
+        path, backend, cropped = screenshot.capture(box)
+        t_capture = time.monotonic() - t0
+        if box and not cropped:
+            try:
+                crop_path = screenshot.crop(path, box)
+            except Exception as exc:  # noqa: BLE001
+                screenshot.cleanup(path)
+                raise ToolError(str(exc)) from exc
             screenshot.cleanup(path)
-            raise ToolError(str(exc)) from exc
-        screenshot.cleanup(path)
-        path = crop_path
-        origin = (box[0], box[1])
-
-    t1 = time.monotonic()
-    content = _image_content(path, origin)
+            path = crop_path
+        t1 = time.monotonic()
+        content = _image_content(path, origin)
     t_process = time.monotonic() - t1
     timing = (f"capture {t_capture * 1000:.0f} ms via {backend}, "
-              f"crop/scale/encode {t_process * 1000:.0f} ms")
+              f"scale/encode {t_process * 1000:.0f} ms")
     log(f"screenshot: {timing}")
     content[-1]["text"] += f" [timing: {timing}]"
     return content
 
 
-def _click_context(x: int, y: int) -> str:
-    """Describe what a click at (x, y) actually landed on.
-
-    Reporting success unconditionally made a click on empty desktop, or on
-    the wrong monitor, read identically to one that worked - the only way to
-    tell them apart was another screenshot. Naming the window under the point
-    and the window that ended up focused turns that into a text check.
-
-    Diagnostics must never break the click itself, so every failure here is
-    swallowed and simply produces no suffix.
-    """
-    def short(win: dict) -> str:
-        #: Browser tab titles run past 100 characters; the point here is to
-        #: identify the window, not to reproduce its caption.
-        title = str(win.get("title", "?"))
-        return title if len(title) <= 48 else title[:47] + "…"
-
-    try:
-        wins = windows.list_windows()
-    except Exception:  # noqa: BLE001 - see docstring
-        return ""
-
-    under = [
-        w for w in wins
-        if not w.get("minimized")
-        and w.get("x", 0) <= x < w.get("x", 0) + w.get("width", 0)
-        and w.get("y", 0) <= y < w.get("y", 0) + w.get("height", 0)
-    ]
-    focused = next((w for w in wins if w.get("focused")), None)
-
-    if not under:
-        return " - landed on empty desktop, no window at that point"
-
-    #: Several windows can contain the point. Only stacking order says which
-    #: one a click reaches; picking the first match instead reported the
-    #: bottom window of a five-deep stack as confidently as a real hit.
-    ranked = sorted(under, key=lambda w: w.get("stack", -1), reverse=True)
-    hit = ranked[0]
-    if len(under) > 1 and hit.get("stack", -1) < 0:
-        #: Backends other than KWin do not report stacking order, so say the
-        #: point is ambiguous rather than name an arbitrary window.
-        names = ", ".join(f'"{short(w)}"' for w in under[:3])
-        return f" - {len(under)} windows overlap that point ({names}); cannot tell which is on top"
-
-    desc = f' - on "{short(hit)}" ({hit.get("app", "?")})'
-    if focused is not None and focused is not hit:
-        desc += f'; keyboard focus is on "{short(focused)}"'
-    return desc
-
-
 @server.tool(
     "click",
     "Move the pointer to a position and click. Coordinates are desktop pixels "
-    "with (0,0) at the top-left of the whole desktop.",
+    "with (0,0) at the top-left of the whole desktop. The result names the "
+    "window that received the click. Pass 'window' to focus a window first and "
+    "refuse the click if something else is on top of it.",
     {
         "type": "object",
         "properties": {
@@ -358,6 +371,7 @@ def _click_context(x: int, y: int) -> str:
                 "description": "1 for a single click, 2 to double-click, 3 to triple-click.",
                 "default": 1, "minimum": 1, "maximum": 3,
             },
+            **GUARD_PROPS,
             **SHOT_PROPS,
         },
         "required": ["x", "y"],
@@ -366,14 +380,18 @@ def _click_context(x: int, y: int) -> str:
 )
 @_needs("input")
 def tool_click(x: int, y: int, button: str = "left", count: int = 1,
-               screenshot_after: str = "monitor", settle_ms: int | None = None):
+               screenshot_after: str = "monitor", settle_ms: int | None = None,
+               window: str | None = None, expect_window: str | None = None):
     _require_input()
+    act = Action(window, expect_window, point=(int(x), int(y)))
+    #: What the click lands on is read from before it: clicking a background
+    #: window raises it, so afterwards the topmost window is a different one.
+    landed = windowstate.click_context(act.wins, int(x), int(y)) if act.wins else ""
     input_backend.click(int(x), int(y), button=button, count=int(count))
     time.sleep(ACTION_PAUSE)
     label = {1: "Clicked", 2: "Double-clicked", 3: "Triple-clicked"}.get(count, "Clicked")
-    return _with_shot(
-        f"{label} {button} button at ({x}, {y}){_click_context(int(x), int(y))}",
-        screenshot_after, (int(x), int(y)), settle_ms)
+    return _with_shot(f"{label} {button} button at ({x}, {y}){landed}",
+                      screenshot_after, (int(x), int(y)), settle_ms, act)
 
 
 @server.tool(
@@ -383,6 +401,7 @@ def tool_click(x: int, y: int, button: str = "left", count: int = 1,
         "type": "object",
         "properties": {
             "x": {"type": "integer"}, "y": {"type": "integer"},
+            **GUARD_PROPS,
             **SHOT_PROPS,
         },
         "required": ["x", "y"],
@@ -391,12 +410,14 @@ def tool_click(x: int, y: int, button: str = "left", count: int = 1,
 )
 @_needs("input")
 def tool_move_mouse(x: int, y: int, screenshot_after: str = "monitor",
-                    settle_ms: int | None = None):
+                    settle_ms: int | None = None, window: str | None = None,
+                    expect_window: str | None = None):
     _require_input()
+    act = Action(window, expect_window, point=(int(x), int(y)))
     input_backend.move(int(x), int(y))
     time.sleep(ACTION_PAUSE)
     return _with_shot(f"Moved pointer to ({x}, {y})", screenshot_after,
-                      (int(x), int(y)), settle_ms)
+                      (int(x), int(y)), settle_ms, act)
 
 
 @server.tool(
@@ -412,6 +433,7 @@ def tool_move_mouse(x: int, y: int, screenshot_after: str = "monitor",
                 "type": "string",
                 "enum": ["left", "right", "middle"], "default": "left",
             },
+            **GUARD_PROPS,
             **SHOT_PROPS,
         },
         "required": ["from_x", "from_y", "to_x", "to_y"],
@@ -420,12 +442,14 @@ def tool_move_mouse(x: int, y: int, screenshot_after: str = "monitor",
 )
 @_needs("input")
 def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "left",
-              screenshot_after: str = "monitor", settle_ms: int | None = None):
+              screenshot_after: str = "monitor", settle_ms: int | None = None,
+              window: str | None = None, expect_window: str | None = None):
     _require_input()
+    act = Action(window, expect_window, point=(int(from_x), int(from_y)))
     input_backend.drag(int(from_x), int(from_y), int(to_x), int(to_y), button=button)
     time.sleep(ACTION_PAUSE)
     return _with_shot(f"Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y})",
-                      screenshot_after, (int(to_x), int(to_y)), settle_ms)
+                      screenshot_after, (int(to_x), int(to_y)), settle_ms, act)
 
 
 @server.tool(
@@ -445,6 +469,7 @@ def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "lef
             },
             "x": {"type": "integer", "description": "Optional pointer X before scrolling"},
             "y": {"type": "integer", "description": "Optional pointer Y before scrolling"},
+            **GUARD_PROPS,
             **SHOT_PROPS,
         },
     },
@@ -453,17 +478,19 @@ def tool_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = "lef
 @_needs("input")
 def tool_scroll(direction: str = "down", amount: int = 3,
                 x: int | None = None, y: int | None = None,
-                screenshot_after: str = "monitor", settle_ms: int | None = None):
+                screenshot_after: str = "monitor", settle_ms: int | None = None,
+                window: str | None = None, expect_window: str | None = None):
     _require_input()
+    point = (int(x), int(y)) if x is not None and y is not None else None
+    act = Action(window, expect_window, point=point)
     input_backend.scroll(
         int(x) if x is not None else None,
         int(y) if y is not None else None,
         direction=direction, amount=int(amount),
     )
     time.sleep(ACTION_PAUSE)
-    point = (int(x), int(y)) if x is not None and y is not None else None
     return _with_shot(f"Scrolled {direction} by {amount}", screenshot_after,
-                      point, settle_ms)
+                      point, settle_ms, act)
 
 
 @server.tool(
@@ -480,6 +507,7 @@ def tool_scroll(direction: str = "down", amount: int = 3,
                                "drop fast input.",
                 "default": 12, "minimum": 0, "maximum": 500,
             },
+            **GUARD_PROPS,
             **SHOT_PROPS,
         },
         "required": ["text"],
@@ -488,12 +516,14 @@ def tool_scroll(direction: str = "down", amount: int = 3,
 )
 @_needs("input")
 def tool_type_text(text: str, delay_ms: int = 12, screenshot_after: str = "monitor",
-                   settle_ms: int | None = None):
+                   settle_ms: int | None = None, window: str | None = None,
+                   expect_window: str | None = None):
     _require_input()
+    act = Action(window, expect_window, typed=True)
     note = input_backend.type_text(text, delay=int(delay_ms) / 1000.0)
     time.sleep(ACTION_PAUSE)
     return _with_shot(f"Typed {len(text)} characters ({note})",
-                      screenshot_after, None, settle_ms)
+                      screenshot_after, None, settle_ms, act)
 
 
 @server.tool(
@@ -517,6 +547,7 @@ def tool_type_text(text: str, delay_ms: int = 12, screenshot_after: str = "monit
                                "tapping it (single combination only).",
                 "minimum": 0, "maximum": 10,
             },
+            **GUARD_PROPS,
             **SHOT_PROPS,
         },
         "required": ["keys"],
@@ -525,8 +556,10 @@ def tool_type_text(text: str, delay_ms: int = 12, screenshot_after: str = "monit
 )
 @_needs("input")
 def tool_press_keys(keys: str, hold_seconds: float | None = None,
-                    screenshot_after: str = "monitor", settle_ms: int | None = None):
+                    screenshot_after: str = "monitor", settle_ms: int | None = None,
+                    window: str | None = None, expect_window: str | None = None):
     _require_input()
+    act = Action(window, expect_window, typed=True)
     try:
         if hold_seconds:
             input_backend.hold_keys(keys, float(hold_seconds))
@@ -535,7 +568,7 @@ def tool_press_keys(keys: str, hold_seconds: float | None = None,
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
     time.sleep(ACTION_PAUSE)
-    return _with_shot(f"Pressed {keys}", screenshot_after, None, settle_ms)
+    return _with_shot(f"Pressed {keys}", screenshot_after, None, settle_ms, act)
 
 
 @server.tool(
@@ -561,6 +594,7 @@ def tool_desktop_info(refresh: bool = False):
         session_env.bootstrap(force=True)
         platform_detect.invalidate()
         windows.invalidate()
+        screenshot.invalidate()
 
     info = platform_detect.summary()
     info["session_env"] = session_env.summary()
@@ -576,6 +610,23 @@ def tool_desktop_info(refresh: bool = False):
         info["input_backend"] = f"unavailable: {exc}"
 
     info["window_backend"] = windows.backend_name()
+    try:
+        feats = sorted(gnome_helper.features()) if platform_detect.gnome_helper_available() else []
+    except Exception:  # noqa: BLE001
+        feats = []
+    info["helper_methods"] = feats
+    info["helper_up_to_date"] = all(
+        m in feats for m in ("WaitStable", "ScreenshotScaled")) if feats else None
+    if feats and not info["helper_up_to_date"]:
+        info["helper_note"] = ("The installed GNOME helper extension is older than "
+                               "this server: run scripts/install-gnome-extension.sh "
+                               "and log out and in again for real stacking order "
+                               "of dialogs, compositor-based wait_for and fast "
+                               "screenshots. Everything works without it, slower.")
+    info["scaled_capture"] = screenshot.scaled_available(
+        (desk.width, desk.height)) if "desk" in locals() else False
+    info["accessibility"] = (True if atspi.available()
+                             else atspi.unavailable_reason())
     info["capture_backends"] = [name for name, _ in screenshot.backend_order()]
     info["settings"] = {
         "allow_input": ALLOW_INPUT,
@@ -667,8 +718,11 @@ def tool_setup(apply: bool = False, allow_root: bool = True):
 
 @server.tool(
     "list_windows",
-    "List open windows with their titles, applications, positions, and sizes. "
-    "Pass a query to list only the windows you care about.",
+    "List open windows front to back, with titles, applications, positions, "
+    "sizes, and 'stack_index' (higher is nearer the top, so of two windows "
+    "covering a point the larger one receives a click there). Dialogs are "
+    "included, with 'transient_for' naming the window they belong to. Pass a "
+    "query to list only the windows you care about.",
     {
         "type": "object",
         "properties": {
@@ -680,16 +734,28 @@ def tool_setup(apply: bool = False, allow_root: bool = True):
             "limit": {
                 "type": "integer", "default": 20, "minimum": 1, "maximum": 200,
             },
+            "check_unsaved": {
+                "type": "boolean", "default": False,
+                "description": "Also look inside each listed window for a "
+                               "'modified' marker and set unsaved=true on those "
+                               "that have unsaved changes (slower; use it to "
+                               "avoid typing into a real document by accident).",
+            },
         },
     },
     annotations={"readOnlyHint": True, "title": "List windows"},
 )
 @_needs("window_management")
-def tool_list_windows(query: str | None = None, limit: int = 20):
+def tool_list_windows(query: str | None = None, limit: int = 20,
+                      check_unsaved: bool = False):
     try:
         found = windows.list_windows()
     except windows.WindowError as exc:
         raise ToolError(str(exc)) from exc
+
+    #: Front to back. Which window is on top is the question every click
+    #: depends on, so the list reads in that order where the backend knows it.
+    found.sort(key=lambda w: w.get("stack_index", -1), reverse=True)
 
     total = len(found)
     if query:
@@ -701,6 +767,9 @@ def tool_list_windows(query: str | None = None, limit: int = 20):
         ]
     matched = len(found)
     found = found[:max(1, int(limit))]
+    if check_unsaved:
+        for win in found:
+            _probe_unsaved(win)
 
     result = {"windows": found, "count": len(found)}
     #: Only mention the wider totals when they differ, so the common case
@@ -710,7 +779,31 @@ def tool_list_windows(query: str | None = None, limit: int = 20):
         result["total_open"] = total
     elif len(found) != total:
         result["total_open"] = total
+    if found and all(w.get("stack_index", -1) < 0 for w in found):
+        result["note"] = ("This desktop does not report stacking order, so "
+                          "which window is on top is unknown.")
     return result
+
+
+def _activate_and_verify(query: str) -> str:
+    """Activate a window and say whether it really took focus.
+
+    Compositors can refuse to hand focus over (focus-stealing prevention), and
+    reporting "Activated" regardless sent the next keystrokes to whatever
+    still had focus.
+    """
+    target = windows.find_window(query)
+    message = windows.activate(query)
+    deadline = time.monotonic() + 0.6
+    focused = None
+    while time.monotonic() < deadline:
+        focused = windowstate.focused_of(_snapshot())
+        if focused is not None and str(focused["id"]) == str(target["id"]):
+            return f"{message} - it now has keyboard focus"
+        time.sleep(0.05)
+    now = windowstate.label(focused) if focused else "no window"
+    return (f"{message}, but it did NOT receive keyboard focus within 0.6 s: "
+            f"{now} still has it. Typing now would go there.")
 
 
 @server.tool(
@@ -747,7 +840,7 @@ def tool_control_window(window: str, action: str, x: int | None = None,
         raise ToolError("Window control is disabled in this extension's settings.")
     try:
         if action == "activate":
-            return windows.activate(window)
+            return _activate_and_verify(window)
         if action == "close":
             return windows.close(window)
         if action == "move_resize":
@@ -823,10 +916,77 @@ def tool_list_applications(query: str | None = None, limit: int = 25,
     return result
 
 
+_NEW_DOC = ("untitled", "new document", "(draft)", "unnamed", "new file",
+            "sans titre", "unbenannt")
+
+
+def _document_kind(win: dict) -> str:
+    """Guess whether a window shows a blank document or an existing file.
+
+    Only a guess from the title: editors say 'Untitled' or 'New Document' for
+    a blank one and put the file name, often with its folder, for a real one.
+    """
+    title = str(win.get("title", "")).lower()
+    if any(marker in title for marker in _NEW_DOC):
+        return "new"
+    if " (~/" in title or " (/" in title or "/" in title:
+        return "existing file"
+    return "unknown"
+
+
+def _same_app(win: dict, app: dict | None) -> bool:
+    """Whether a window plausibly belongs to a launched application."""
+    if app is None:
+        return True
+    ident = str(app.get("id", "")).lower().removesuffix(".desktop")
+    wanted = {ident, str(app.get("name", "")).lower()}
+    wanted.discard("")
+    have = {str(win.get("app", "")).lower(), str(win.get("wm_class", "")).lower(),
+            str(win.get("title", "")).lower()}
+    return any(w and (w in h or h and h in w) for w in wanted for h in have if h)
+
+
+def _wait_for_launch(before: list[dict] | None, app: dict | None,
+                     wait: float) -> list[dict] | None:
+    """Poll until the launched application has a new or focused window."""
+    if before is None:
+        time.sleep(min(wait, 1.0))
+        return _snapshot()
+    known = {w["id"]: w.get("title") for w in before}
+    #: An application that is already running either shows something new
+    #: almost at once or, as a single-instance app handing the request to its
+    #: existing window, shows nothing at all. Waiting the full time for the
+    #: second case would make every relaunch of a running app look hung.
+    running = any(_same_app(w, app) for w in before)
+    deadline = time.monotonic() + (min(wait, 1.2) if running else wait)
+    wins = before
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        wins = _snapshot() or wins
+        fresh = [w for w in wins if w["id"] not in known and _same_app(w, app)]
+        focus = windowstate.focused_of(wins)
+        focus_before = windowstate.focused_of(before)
+        retitled = [w for w in wins if w["id"] in known
+                    and known[w["id"]] != w.get("title") and _same_app(w, app)]
+        refocused = (focus is not None and _same_app(focus, app)
+                     and (focus_before is None or focus["id"] != focus_before["id"]))
+        if fresh or retitled or refocused:
+            #: Let a window that has just appeared finish setting its title; the
+            #: first title an application reports is often a placeholder.
+            time.sleep(0.25)
+            return _snapshot() or wins
+    return wins
+
+
 @server.tool(
     "launch_application",
     "Launch a desktop application by name or desktop id, or open a file or URL "
-    "with its default handler.",
+    "with its default handler. Waits for the application to show a window and "
+    "reports what actually opened: the focused window, and whether it is a "
+    "blank document or an existing file - applications often restore their "
+    "last session instead of starting empty, and typing into that edits the "
+    "old file. Pass new_document to start a blank one (sends Ctrl+N when the "
+    "window that opened is not already blank).",
     {
         "type": "object",
         "properties": {
@@ -844,22 +1004,97 @@ def tool_list_applications(query: str | None = None, limit: int = 25,
                 "type": "array", "items": {"type": "string"},
                 "description": "Arguments passed to the application.",
             },
+            "new_document": {
+                "type": "boolean", "default": False,
+                "description": "For editors and similar: make sure a blank "
+                               "document is in front, sending Ctrl+N if the "
+                               "window that opened shows an existing file.",
+            },
+            "wait_seconds": {
+                "type": "number", "default": 4, "minimum": 0, "maximum": 30,
+                "description": "How long to wait for a window to appear.",
+            },
+            **{k: ({**v, "default": "none"} if k == "screenshot_after" else v)
+               for k, v in SHOT_PROPS.items()},
         },
     },
     annotations={"title": "Launch application"},
 )
 def tool_launch_application(application: str | None = None, uri: str | None = None,
-                            args: list[str] | None = None):
+                            args: list[str] | None = None, new_document: bool = False,
+                            wait_seconds: float = 4.0, screenshot_after: str = "none",
+                            settle_ms: int | None = None):
     if not ALLOW_APP_LAUNCH:
         raise ToolError("Application launching is disabled in this extension's settings.")
+    if not (uri or application):
+        raise ToolError("Provide either 'application' or 'uri'.")
+    before = _snapshot()
+    app = None
     try:
         if uri:
-            return apps.open_uri(uri)
-        if application:
-            return apps.launch(application, args)
+            text = apps.open_uri(uri)
+        else:
+            app = apps.resolve(application)
+            text = apps.launch(application, args)
     except apps.AppError as exc:
         raise ToolError(str(exc)) from exc
-    raise ToolError("Provide either 'application' or 'uri'.")
+
+    wins = _wait_for_launch(before, app, max(0.0, float(wait_seconds)))
+    lines = [text]
+    if wins is None:
+        lines.append("Window listing is not available here, so what opened "
+                     "cannot be reported. Take a screenshot.")
+        return _with_shot("\n".join(lines), screenshot_after, None, settle_ms)
+
+    focus = windowstate.focused_of(wins)
+    mine = focus if focus is not None and _same_app(focus, app) else None
+    if mine is None and new_document and ALLOW_WINDOW_CONTROL and ALLOW_INPUT:
+        #: A relaunched single-instance app usually does not take focus on its
+        #: own, and Ctrl+N goes to whatever does have it. Bring its window up.
+        own = [w for w in wins if _same_app(w, app) and windowstate.visible(w)]
+        own.sort(key=lambda w: w.get("stack_index", -1), reverse=True)
+        if own:
+            try:
+                windows.activate_window(own[0])
+                time.sleep(0.4)
+                wins = _snapshot() or wins
+                focus = windowstate.focused_of(wins)
+                if focus is not None and _same_app(focus, app):
+                    mine = focus
+                    lines.append("Brought its existing window to the front.")
+            except windows.WindowError:
+                pass
+    if mine is not None:
+        _probe_unsaved(mine)
+        kind = _document_kind(mine)
+        if new_document and kind != "new":
+            if not ALLOW_INPUT:
+                lines.append("new_document was skipped: input control is disabled.")
+            else:
+                input_backend.press_sequence("ctrl+n")
+                wins = _wait_for_launch(wins, app, 2.0) or wins
+                focus = windowstate.focused_of(wins)
+                mine = focus if focus is not None and _same_app(focus, app) else mine
+                kind = _document_kind(mine) if mine else "unknown"
+                lines.append("Sent Ctrl+N to start a new document.")
+        note = {
+            "new": " - a blank/new document, safe to type into",
+            "existing file": " - an EXISTING FILE, not a blank document: typing "
+                             "here edits it. Pass new_document=true to start a "
+                             "blank one",
+            "unknown": "",
+        }[kind]
+        lines.append(f"In front: {windowstate.label(mine)}{note}.")
+        if mine.get("unsaved"):
+            lines.append("It already has unsaved changes.")
+    else:
+        lines.append("No window of this application has focus yet - it may "
+                     "still be starting, or an existing window kept focus.")
+        if focus is not None:
+            lines.append(f"Focus is on {windowstate.label(focus)}.")
+    for win in windowstate.diff(before, wins).get("opened", []):
+        lines.append(f"New {windowstate._kind(win)}: {windowstate.label(win)}")
+    return _with_shot("\n".join(lines), screenshot_after, None, settle_ms)
 
 
 @server.tool(
@@ -908,16 +1143,31 @@ def tool_wait(seconds: float = 1.0):
 #
 # The slow part of a computer-use loop is the model round trip, not the
 # desktop. Everything below exists to need fewer of them: actions return
-# their own screenshot, several actions travel in one call, and waiting for
-# the UI happens here, on the machine, instead of in screenshot-and-check
-# turns.
+# their own screenshot and a text report of what changed, several actions
+# travel in one call, and waiting for the UI happens here, on the machine,
+# instead of in screenshot-and-check turns.
 
 #: Where the last action happened, so a keystroke or a wait without a
 #: position of its own is still captured on the monitor in use.
 _last_point: list = [None]
 
-#: How long the screen must stay unchanged to count as settled.
-STABLE_MS = _env_int("LCU_STABLE_MS", 400)
+#: How long the target must stay unchanged to count as settled.
+STABLE_MS = _env_int("LCU_STABLE_MS", 300)
+
+#: How long a guarded action waits for its window to come to the front.
+RAISE_TIMEOUT = 0.8
+
+
+def _snapshot() -> list[dict] | None:
+    """The window list, or None when this desktop cannot provide one.
+
+    Window state is an enhancement to every action, never a precondition: a
+    desktop with no window backend must still click and type.
+    """
+    try:
+        return windows.list_windows()
+    except Exception:  # noqa: BLE001 - see docstring
+        return None
 
 
 def _monitor_at(x: int, y: int):
@@ -927,21 +1177,156 @@ def _monitor_at(x: int, y: int):
     return None
 
 
-def _focused_point() -> tuple[int, int] | None:
+# ---------------------------------------------------------------- guards
+
+
+def _guard_window(wins: list[dict], query: str, point):
+    """Raise the named window and prove it is what the action will reach."""
+    target = windowstate.resolve(wins, query)
+
+    def check(current: list[dict]) -> dict:
+        found = next((w for w in current if w["id"] == target["id"]), None)
+        if found is None:
+            raise windowstate.GuardError(f"{windowstate.label(target)} is gone.")
+        if point is not None:
+            windowstate.check_pointer(current, found, *point)
+        else:
+            windowstate.check_focus(current, found)
+        return found
+
+    if point is not None and not windowstate.contains(target, *point):
+        raise windowstate.GuardError(
+            f"({point[0]}, {point[1]}) is outside {windowstate.label(target)}, "
+            f"which spans x {target['x']}..{target['x'] + target['width']}, "
+            f"y {target['y']}..{target['y'] + target['height']}")
     try:
-        for win in windows.list_windows():
-            if win.get("focused"):
-                return (int(win.get("x", 0)) + int(win.get("width", 0)) // 2,
-                        int(win.get("y", 0)) + int(win.get("height", 0)) // 2)
-    except Exception:  # noqa: BLE001 - only used to pick a monitor
+        return wins, check(wins)
+    except windowstate.GuardError as first:
+        last = first
+    if not ALLOW_WINDOW_CONTROL:
+        raise windowstate.GuardError(
+            f"{last} Window control is disabled in this extension's settings, "
+            "so it cannot be raised.")
+    try:
+        windows.activate_window(target)
+    except windows.WindowError as exc:
+        raise windowstate.GuardError(f"{last} Raising it failed: {exc}") from exc
+    deadline = time.monotonic() + RAISE_TIMEOUT
+    while time.monotonic() < deadline:
+        time.sleep(0.04)
+        wins = _snapshot() or wins
+        try:
+            return wins, check(wins)
+        except windowstate.GuardError as exc:
+            last = exc
+    raise last
+
+
+def _guard_expect(wins: list[dict], expected: str, point) -> dict:
+    """Prove the window at the point (or with focus) is the expected one."""
+    if point is not None:
+        hit, under = windowstate.topmost_at(wins, *point)
+        if hit is None:
+            raise windowstate.GuardError(
+                f"expected a window matching {expected!r} at {point}, but "
+                + ("nothing is there" if not under else
+                   f"{len(under)} windows overlap and this backend cannot say "
+                   "which is on top"))
+        got, where = hit, f"the topmost window at {point}"
+    else:
+        got = windowstate.focused_of(wins)
+        if got is None:
+            raise windowstate.GuardError(
+                f"expected {expected!r} to have keyboard focus, but nothing does")
+        where = "the focused window"
+    if not windowstate.matches(got, expected):
+        raise windowstate.GuardError(
+            f"expected {where} to match {expected!r}, but it is "
+            f"{windowstate.label(got)}")
+    blocker = windowstate.modal_child(wins, got)
+    if blocker is not None:
+        raise windowstate.GuardError(
+            f"{windowstate.label(got)} is blocked by modal dialog "
+            f"{windowstate.label(blocker)}.")
+    return got
+
+
+def _guard(wins, window: str | None, expect: str | None, point):
+    """Run whichever precondition was asked for. Returns (snapshot, target)."""
+    if not (window or expect):
+        return wins, None
+    if wins is None:
+        raise ToolError(
+            "'window' and 'expect_window' need window listing, which is not "
+            "available on this desktop. Call get_desktop_info to see why.")
+    try:
+        if window:
+            return _guard_window(wins, window, point)
+        return wins, _guard_expect(wins, expect, point)
+    except windowstate.GuardError as exc:
+        raise ToolError(f"Refused - nothing was clicked or typed. {exc}") from exc
+
+
+class Action:
+    """Window state around one action.
+
+    Holds the snapshot from before it - what the click is judged against, and
+    what the report of changes is relative to - and the guard check that
+    decides whether the action may happen at all.
+    """
+
+    def __init__(self, window: str | None = None, expect_window: str | None = None,
+                 point: tuple[int, int] | None = None, typed: bool = False):
+        self.before = _snapshot()
+        #: Whether this action puts text into something, which is when "did I
+        #: just modify a real document?" is worth a look.
+        self.typed = typed
+        self.wins, self.target = _guard(self.before, window, expect_window, point)
+
+
+def _probe_unsaved(win: dict | None) -> None:
+    """Mark win as having unsaved changes if its header says so.
+
+    The window title often does not (GNOME Text Editor keeps its modified
+    marker out of it), so the accessibility tree is asked. Best effort and
+    time-boxed: this runs after typing, and finding nothing is a normal result.
+    """
+    if win is None or win.get("unsaved") or not atspi.available():
+        return
+    try:
+        frame, _note = atspi.find_frame(win.get("pid"), str(win.get("title", "")))
+        if frame is not None and atspi.unsaved_marker(frame):
+            win["unsaved"] = True
+    except Exception:  # noqa: BLE001 - a hint must never break an action
         pass
-    return None
 
 
-def _capture_scope(scope: str, point: tuple[int, int] | None = None) -> list[dict]:
+# --------------------------------------------------------------- capture
+
+
+def _focused_point(wins: list[dict] | None) -> tuple[int, int] | None:
+    win = windowstate.focused_of(wins)
+    if win is None:
+        return None
+    return (int(win.get("x", 0)) + int(win.get("width", 0)) // 2,
+            int(win.get("y", 0)) + int(win.get("height", 0)) // 2)
+
+
+def _capture_scope(scope: str, point: tuple[int, int] | None = None,
+                   wins: list[dict] | None = None,
+                   act: "Action | None" = None) -> list[dict]:
     if scope == "desktop":
         return tool_screenshot()
-    where = point or _last_point[0] or _focused_point()
+    if scope == "window":
+        win = None
+        if act is not None and act.target is not None:
+            win = next((w for w in wins or [] if w["id"] == act.target["id"]), None)
+        win = win or windowstate.focused_of(wins)
+        if win is not None:
+            box = stability.clip((win["x"], win["y"], win["width"], win["height"]))
+            if box is not None:
+                return tool_screenshot(region=dict(zip(("x", "y", "width", "height"), box)))
+    where = point or _last_point[0] or _focused_point(wins)
     mon = _monitor_at(*where) if where else None
     if mon is None or len(geometry.get_desktop().monitors) < 2:
         return tool_screenshot()
@@ -950,72 +1335,120 @@ def _capture_scope(scope: str, point: tuple[int, int] | None = None) -> list[dic
 
 def _with_shot(text: str, scope: str = "monitor",
                point: tuple[int, int] | None = None,
-               settle_ms: int | None = None):
-    """Append a screenshot to an action's result unless told not to.
+               settle_ms: int | None = None, act: "Action | None" = None):
+    """Finish an action's result: wait for the UI, report state, attach a shot.
+
+    The window report is read after the settle delay, so a dialog the action
+    opened is already there. With scope "none" there is no delay unless one is
+    asked for - that is the fast path for steps whose outcome is not needed.
 
     A failed capture must not turn a successful action into a failed tool
     call - the model would retry an action that already happened.
     """
     if point is not None:
         _last_point[0] = point
-    if scope == "none":
-        return text
-    delay = SETTLE_MS if settle_ms is None else max(0, int(settle_ms))
+    if settle_ms is None:
+        delay = 0 if scope == "none" else SETTLE_MS
+    else:
+        delay = max(0, int(settle_ms))
     if delay:
         time.sleep(delay / 1000.0)
+
+    after = _snapshot() if act is not None and act.before is not None else None
+    if act is not None and act.typed:
+        _probe_unsaved(windowstate.focused_of(after))
+    if act is not None:
+        report = windowstate.state_text(act.before, after)
+        if report:
+            text = f"{text}\n{report}"
+    if scope == "none":
+        return text
     try:
-        shot = _capture_scope(scope, point)
+        shot = _capture_scope(scope, point, after, act)
     except Exception as exc:  # noqa: BLE001 - see docstring
         return f"{text}\n(The action succeeded, but the screenshot after it failed: {exc})"
     return [{"type": "text", "text": text}] + shot
 
 
-# ----------------------------------------------------------- change detection
-
-
-def _frame_signature():
-    """A cheap fingerprint of the screen for change detection.
-
-    With Pillow it is a small grayscale thumbnail, compared with a tolerance
-    so a blinking caret or a ticking clock does not count as a change. Without
-    Pillow it falls back to a hash of the capture, which is exact but treats
-    any change at all as a change.
-    """
-    path, _ = screenshot.capture_full()
-    try:
-        if getattr(screenshot, "_HAS_PIL", False):
-            from PIL import Image  # type: ignore
-            with Image.open(path) as img:
-                return list(img.convert("L").resize((192, 64)).getdata())
-        import hashlib
-        with open(path, "rb") as fh:
-            return hashlib.sha1(fh.read()).hexdigest()
-    finally:
-        screenshot.cleanup(path)
-
-
-def _frames_differ(a, b, tolerance: float = 0.6) -> bool:
-    if isinstance(a, str) or isinstance(b, str) or len(a) != len(b):
-        return a != b
-    return sum(abs(p - q) for p, q in zip(a, b)) / max(1, len(a)) > tolerance
+# ------------------------------------------------------------------ waiting
 
 
 WAIT_CONDITIONS = ["screen_stable", "screen_changed", "window_exists",
                    "window_gone", "window_focused"]
 
+#: Fields shared by the wait_for tool and the wait_for batch step.
+WAIT_PROPS = {
+    "quiet_ms": {
+        "type": "integer", "minimum": stability.MIN_QUIET_MS,
+        "maximum": stability.MAX_QUIET_MS, "default": STABLE_MS,
+        "description": "For screen_stable: how long nothing may change.",
+    },
+    "window": {
+        "type": "string",
+        "description": "Watch only this window's application (title substring, "
+                       "app name, or id). Without it the focused application "
+                       "is watched, so activity elsewhere on screen - a ticking "
+                       "timer, the clock - does not hold things up.",
+    },
+    "region": {
+        "type": "object",
+        "description": "Watch only this rectangle of the desktop, in pixels.",
+        "properties": {
+            "x": {"type": "integer"}, "y": {"type": "integer"},
+            "width": {"type": "integer"}, "height": {"type": "integer"},
+        },
+        "required": ["x", "y", "width", "height"],
+    },
+    "scope": {
+        "type": "string", "enum": ["app", "screen"], "default": "app",
+        "description": "'screen' watches everything on screen instead of the "
+                       "focused application.",
+    },
+}
 
-def _window_matches(win: dict, needle: str) -> bool:
-    needle = needle.lower()
-    return (needle in str(win.get("title", "")).lower()
-            or needle in str(win.get("app", "")).lower())
+
+def _wait_target(window, region, scope, wins):
+    """Resolve wait_for's scoping fields to (window, pixel box, whole screen)."""
+    box = None
+    if region:
+        box = stability.clip((int(region["x"]), int(region["y"]),
+                              int(region["width"]), int(region["height"])))
+        if box is None:
+            raise ToolError("region is outside the desktop or smaller than 8x8 pixels.")
+    win = None
+    if window:
+        if wins is None:
+            raise ToolError("'window' needs window listing, which is not "
+                            "available on this desktop.")
+        try:
+            win = windowstate.resolve(wins, window)
+        except windowstate.GuardError as exc:
+            raise ToolError(str(exc)) from exc
+    return win, box, scope == "screen"
+
+
+def _pixel_box(win, box, screen, wins):
+    """The area to compare pixels over for a wait target."""
+    if box is not None or screen:
+        return box
+    win = win or windowstate.focused_of(wins)
+    return stability.app_box(wins, win) if win is not None and wins else None
+
+
+def _change_baseline(window=None, region=None, scope="app"):
+    """A frame to compare screen_changed against, taken before an action."""
+    wins = _snapshot()
+    win, box, screen = _wait_target(window, region, scope, wins)
+    return stability.frame(_pixel_box(win, box, screen, wins))
 
 
 def _wait_for(condition: str, value: str | None = None, timeout: float = 10.0,
-              baseline=None) -> tuple[bool, float]:
-    """Poll until a condition holds. Returns (met, seconds_waited).
+              baseline=None, quiet_ms: int | None = None, window: str | None = None,
+              region: dict | None = None, scope: str = "app") -> tuple[bool, float, str]:
+    """Wait for a condition. Returns (met, seconds_waited, how).
 
-    baseline is a frame signature taken before the action being waited on;
-    without it, screen_changed compares against the screen as it is now.
+    baseline is a frame taken before the action being waited on; without it,
+    screen_changed compares against the screen as it is now.
     """
     if condition not in WAIT_CONDITIONS:
         raise ToolError(f"Unknown condition {condition!r}. "
@@ -1032,46 +1465,44 @@ def _wait_for(condition: str, value: str | None = None, timeout: float = 10.0,
                 wins = windows.list_windows()
             except windows.WindowError as exc:
                 raise ToolError(str(exc)) from exc
-            hits = [w for w in wins if _window_matches(w, value)]
+            hits = [w for w in wins if windowstate.matches(w, value)]
             if condition == "window_exists" and hits:
-                return True, time.monotonic() - start
+                return True, time.monotonic() - start, "window list"
             if condition == "window_gone" and not hits:
-                return True, time.monotonic() - start
+                return True, time.monotonic() - start, "window list"
             if condition == "window_focused" and any(w.get("focused") for w in hits):
-                return True, time.monotonic() - start
+                return True, time.monotonic() - start, "window list"
             if time.monotonic() >= deadline:
-                return False, time.monotonic() - start
-            time.sleep(0.15)
+                return False, time.monotonic() - start, "window list"
+            time.sleep(0.1)
 
-    prev = baseline if baseline is not None else _frame_signature()
-    if condition == "screen_changed" and baseline is not None:
+    wins = _snapshot()
+    win, box, screen = _wait_target(window, region, scope, wins)
+    quiet = STABLE_MS if quiet_ms is None else quiet_ms
+
+    if condition == "screen_stable":
+        return stability.wait_stable(quiet, timeout, box=box, window=win,
+                                     wins=wins, screen=screen)
+
+    # screen_changed
+    area = _pixel_box(win, box, screen, wins)
+    prev = baseline if baseline is not None else stability.frame(area)
+    if baseline is not None and stability.differs(
+            prev, stability.frame(area), stability.CHANGE_FRACTION):
         # The change may already have happened between the action and now.
-        cur = _frame_signature()
-        if _frames_differ(prev, cur):
-            return True, time.monotonic() - start
-        prev = cur
-    stable_since = time.monotonic()
+        return True, time.monotonic() - start, "pixels"
     while time.monotonic() < deadline:
-        cur = _frame_signature()
-        changed = _frames_differ(prev, cur)
-        now = time.monotonic()
-        if condition == "screen_changed":
-            if changed:
-                return True, now - start
-            continue
-        if changed:
-            stable_since = now
-            prev = cur
-        elif (now - stable_since) * 1000 >= STABLE_MS:
-            return True, now - start
-    return False, time.monotonic() - start
+        time.sleep(stability.POLL)
+        if stability.differs(prev, stability.frame(area), stability.CHANGE_FRACTION):
+            return True, time.monotonic() - start, "pixels"
+    return False, time.monotonic() - start, "pixels"
 
 
 def _describe_wait(condition: str, value: str | None, met: bool, took: float,
-                   timeout: float) -> str:
+                   timeout: float, how: str = "") -> str:
     what = condition + (f" {value!r}" if value else "")
     if met:
-        return f"{what}: met after {took:.1f} s"
+        return f"{what}: met after {took:.1f} s" + (f" (by {how})" if how else "")
     return f"{what}: NOT met - timed out after {timeout:g} s"
 
 
@@ -1079,9 +1510,11 @@ def _describe_wait(condition: str, value: str | None, met: bool, took: float,
     "wait_for",
     "Wait on this machine until something happens, instead of sleeping and "
     "taking screenshots to check. Conditions: screen_stable (nothing has "
-    "changed for a moment - a page or dialog finished loading), "
-    "screen_changed (anything changed), window_exists / window_gone / "
-    "window_focused (a window whose title or app contains 'value').",
+    "repainted for quiet_ms - a page or dialog finished loading; typically "
+    "returns in about 0.3 s), screen_changed (anything changed), "
+    "window_exists / window_gone / window_focused (a window whose title or "
+    "app contains 'value'). By default the focused application is watched; "
+    "narrow it with 'window' or 'region', or widen it with scope 'screen'.",
     {
         "type": "object",
         "properties": {
@@ -1093,6 +1526,7 @@ def _describe_wait(condition: str, value: str | None, met: bool, took: float,
             "timeout_seconds": {
                 "type": "number", "minimum": 0.1, "maximum": 60, "default": 10,
             },
+            **WAIT_PROPS,
             **SHOT_PROPS,
         },
         "required": ["condition"],
@@ -1101,19 +1535,260 @@ def _describe_wait(condition: str, value: str | None, met: bool, took: float,
 )
 def tool_wait_for(condition: str, value: str | None = None,
                   timeout_seconds: float = 10.0, screenshot_after: str = "monitor",
-                  settle_ms: int | None = None):
-    met, took = _wait_for(condition, value, timeout_seconds)
-    text = _describe_wait(condition, value, met, took, timeout_seconds)
+                  settle_ms: int | None = None, quiet_ms: int | None = None,
+                  window: str | None = None, region: dict | None = None,
+                  scope: str = "app"):
+    act = Action()
+    met, took, how = _wait_for(condition, value, timeout_seconds, None, quiet_ms,
+                               window, region, scope)
+    text = _describe_wait(condition, value, met, took, timeout_seconds, how)
     #: The wait itself established that the screen is settled; another
     #: settle delay before the screenshot would only add latency.
-    return _with_shot(text, screenshot_after, None, 0 if settle_ms is None else settle_ms)
+    return _with_shot(text, screenshot_after, None,
+                      0 if settle_ms is None else settle_ms, act)
+
+
+# ------------------------------------------------------- accessibility tree
+#
+# Reading a button's position off a downscaled screenshot is the main source
+# of misclicks. Where the toolkit publishes an accessibility tree, the exact
+# bounds are looked up instead.
+
+
+def _norm(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def _window_elements(query: str, retried: bool = False):
+    """Resolve a window and read its interactive elements.
+
+    Returns (window, frame, elements, info, notes).
+    """
+    if not atspi.available():
+        raise ToolError(atspi.unavailable_reason())
+    wins = _snapshot()
+    if wins is None:
+        raise ToolError("Window listing is not available on this desktop, and "
+                        "the accessibility tree is read per window.")
+    try:
+        win = windowstate.resolve(wins, query)
+    except windowstate.GuardError as exc:
+        raise ToolError(str(exc)) from exc
+    notes = []
+    try:
+        frame, note = atspi.find_frame(win.get("pid"), str(win.get("title", "")))
+        if frame is None and not retried:
+            # Qt, Chromium and Firefox publish nothing until accessibility is
+            # on for the session; GTK always does. Switch it on once and look
+            # again - it lasts only until the accessibility bus restarts.
+            if atspi.enable_accessibility():
+                time.sleep(0.6)
+                notes.append("Accessibility was switched on for this session "
+                             "(it resets at logout). Applications started before "
+                             "that may need restarting to publish their controls.")
+                return _window_elements(query, retried=True)
+        if note:
+            notes.append(note)
+        if frame is None:
+            raise ToolError(
+                f"{windowstate.label(win)} publishes no accessibility tree. "
+                "Fall back to screenshot coordinates.")
+        elements, info = atspi.collect(
+            frame, (int(win["x"]), int(win["y"])),
+            (int(win["width"]), int(win["height"])))
+    except atspi.AtspiError as exc:
+        raise ToolError(str(exc)) from exc
+    if info.get("offset_warning"):
+        notes.append(info["offset_warning"])
+    if info.get("truncated"):
+        notes.append("The tree was too large to read completely; results are partial.")
+    return win, frame, elements, info, notes
+
+
+def _filter_elements(elements: list[dict], name: str | None, role: str | None,
+                     include_disabled: bool = True) -> list[dict]:
+    out = []
+    for el in elements:
+        if name and name.lower() not in el["name"].lower():
+            continue
+        if role and _norm(role) not in _norm(el["role"]):
+            continue
+        if not include_disabled and "disabled" in el.get("states", ()):
+            continue
+        out.append(el)
+    return out
+
+
+def _public(element: dict, index: int) -> dict:
+    return {"index": index, **{k: v for k, v in element.items() if not k.startswith("_")}}
+
+
+@server.tool(
+    "list_elements",
+    "List the interactive elements of a window - buttons, fields, menu items, "
+    "tabs, links - with their role, name, state, and exact bounds in desktop "
+    "pixels, read from the application's accessibility tree. Prefer this to "
+    "estimating coordinates from a screenshot, and click the result with "
+    "click_element (most reliable) or at its 'center'. Bounds come from the "
+    "toolkit and can be a few pixels off for some widgets, so check them "
+    "against a screenshot before clicking small targets by coordinates. Works "
+    "for GTK and Qt applications and for browsers with accessibility on; an "
+    "application that publishes nothing reports so, and you fall back to "
+    "screenshots.",
+    {
+        "type": "object",
+        "properties": {
+            "window": {"type": "string",
+                       "description": "Window title substring, app name, or id."},
+            "name": {"type": "string",
+                     "description": "Only elements whose name contains this."},
+            "role": {"type": "string",
+                     "description": "Only this kind of element, e.g. 'button', "
+                                    "'entry', 'menu item', 'check box'."},
+            "include_disabled": {"type": "boolean", "default": True},
+            "limit": {"type": "integer", "default": 80, "minimum": 1, "maximum": 500},
+        },
+        "required": ["window"],
+    },
+    annotations={"readOnlyHint": True, "title": "List elements"},
+)
+def tool_list_elements(window: str, name: str | None = None, role: str | None = None,
+                       include_disabled: bool = True, limit: int = 80):
+    win, _frame, elements, _info, notes = _window_elements(window)
+    matched = _filter_elements(elements, name, role, include_disabled)
+    shown = matched[:max(1, int(limit))]
+    result = {
+        "window": windowstate.label(win),
+        "count": len(shown),
+        "elements": [_public(el, i) for i, el in enumerate(shown)],
+    }
+    if len(matched) > len(shown):
+        result["matched"] = len(matched)
+        result["note"] = "List truncated at limit; narrow with name or role."
+    if notes:
+        result["notes"] = notes
+    return result
+
+
+def _pick_element(matches: list[dict], name: str | None, role: str | None,
+                  index: int | None, win: dict) -> dict:
+    where = windowstate.label(win)
+    if not matches:
+        raise ToolError(f"No element in {where} matches "
+                        f"name={name!r} role={role!r}. Use list_elements to see "
+                        "what it exposes.")
+    if index is not None:
+        if not 0 <= int(index) < len(matches):
+            raise ToolError(f"index {index} is out of range: {len(matches)} elements match.")
+        return matches[int(index)]
+    if len(matches) == 1:
+        return matches[0]
+    if name:
+        exact = [m for m in matches if m["name"].lower() == name.lower()]
+        if len(exact) == 1:
+            return exact[0]
+    options = "; ".join(f'[{i}] {m["role"]} "{m["name"][:40]}" at {tuple(m["center"])}'
+                        for i, m in enumerate(matches[:8]))
+    raise ToolError(f"{len(matches)} elements in {where} match - pass 'index' to "
+                    f"choose one: {options}")
+
+
+ELEMENT_METHODS = ["auto", "action", "mouse"]
+
+
+def _click_element(window: str, name: str | None, role: str | None,
+                   index: int | None, button: str, count: int,
+                   method: str) -> tuple[str, tuple[int, int]]:
+    """Find an element and click (or activate) it. Returns (text, point).
+
+    A control's own accessibility action is more dependable than a mouse
+    click: it needs no coordinates, and toolkit-reported bounds are sometimes
+    off (GTK4 can offset a widget by its margin). So 'auto' uses the action for
+    an ordinary left click when the control has one, and the mouse otherwise.
+    """
+    if not (name or role):
+        raise ToolError("click_element needs a 'name' or a 'role'.")
+    if method not in ELEMENT_METHODS:
+        raise ToolError(f"method must be one of: {', '.join(ELEMENT_METHODS)}")
+    win, frame, elements, _info, notes = _window_elements(window)
+    matches = _filter_elements(elements, name, role, include_disabled=False)
+    el = _pick_element(matches, name, role, index, win)
+    what = f'{el["role"]} "{el["name"]}"'
+    point = (int(el["center"][0]), int(el["center"][1]))
+    extra = f" Note: {' '.join(notes)}" if notes else ""
+
+    plain_left = button == "left" and int(count) == 1
+    if method == "action" or (method == "auto" and plain_left and "_action" in el):
+        if "_action" not in el:
+            raise ToolError(f"{what} exposes no action; use method 'mouse'.")
+        #: Bring the window forward so the result is visible, but the action
+        #: itself does not depend on it, so a failure to raise is not an error.
+        try:
+            _guard(_snapshot(), str(win["id"]), None, None)
+        except ToolError:
+            pass
+        if atspi.do_action(frame, el["_path"], el["_action"]):
+            return (f"Activated {what} in {windowstate.label(win)} via its "
+                    f"accessibility action.{extra}"), point
+        if method == "action":
+            raise ToolError(f"{what} did not accept its action; use method 'mouse'.")
+
+    _require_input()
+    wins, _target = _guard(_snapshot(), str(win["id"]), None, point)
+    landed = windowstate.click_context(wins, *point) if wins else ""
+    input_backend.click(point[0], point[1], button=button, count=int(count))
+    return f"Clicked {what} at {point}{landed}.{extra}", point
+
+
+@server.tool(
+    "click_element",
+    "Click a control by name or role instead of by coordinates, using the "
+    "window's accessibility tree. The window is raised first, and the click is "
+    "refused if something is covering the control. If several elements match, "
+    "the error lists them with indexes - pass 'index' to pick one. By default "
+    "a plain left click runs the control's own accessibility action when it "
+    "has one - exact, and independent of where the toolkit says the control "
+    "is - and uses the mouse otherwise; set method 'mouse' to always move the "
+    "pointer, or 'action' to never.",
+    {
+        "type": "object",
+        "properties": {
+            "window": {"type": "string",
+                       "description": "Window title substring, app name, or id."},
+            "name": {"type": "string",
+                     "description": "The control's name (case-insensitive substring)."},
+            "role": {"type": "string",
+                     "description": "Control type, e.g. 'button', 'menu item', 'entry'."},
+            "index": {"type": "integer", "minimum": 0,
+                      "description": "Which match to use when several fit."},
+            "button": {"type": "string", "enum": ["left", "right", "middle"],
+                       "default": "left"},
+            "count": {"type": "integer", "default": 1, "minimum": 1, "maximum": 3},
+            "method": {"type": "string", "enum": ELEMENT_METHODS, "default": "auto"},
+            **SHOT_PROPS,
+        },
+        "required": ["window"],
+    },
+    annotations={"title": "Click element"},
+)
+def tool_click_element(window: str, name: str | None = None, role: str | None = None,
+                       index: int | None = None, button: str = "left", count: int = 1,
+                       method: str = "auto", screenshot_after: str = "monitor",
+                       settle_ms: int | None = None):
+    act = Action()
+    text, point = _click_element(window, name, role, index, button, count, method)
+    time.sleep(ACTION_PAUSE)
+    return _with_shot(text, screenshot_after, point, settle_ms, act)
 
 
 # ---------------------------------------------------------------------- batch
 
 BATCH_ACTIONS = ["click", "move", "drag", "scroll", "type", "keys", "wait",
-                 "wait_for", "focus_window"]
+                 "wait_for", "focus_window", "assert", "if_window", "click_element"]
 MAX_BATCH_STEPS = 50
+MAX_BATCH_DEPTH = 3
+_POINTER_ACTIONS = ("click", "move", "drag", "scroll")
+_INPUT_ACTIONS = _POINTER_ACTIONS + ("type", "keys")
 
 
 def _step_point(step: dict) -> tuple[int, int] | None:
@@ -1124,16 +1799,91 @@ def _step_point(step: dict) -> tuple[int, int] | None:
     return None
 
 
-def _run_step(step: dict, baseline=None) -> str:
+def _guard_point(step: dict):
+    """Where a step's pointer lands first - the point its guard is judged at."""
+    if step.get("action") == "drag":
+        return int(step["from_x"]), int(step["from_y"])
+    return _step_point(step) if step.get("action") in _POINTER_ACTIONS else None
+
+
+def _batch_types(steps: list) -> bool:
+    """Whether any step, however nested, enters text or presses keys."""
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        if step.get("action") in ("type", "keys"):
+            return True
+        for branch in ("then", "else"):
+            if isinstance(step.get(branch), list) and _batch_types(step[branch]):
+                return True
+    return False
+
+
+def _duration(seconds: float) -> str:
+    return f"{seconds * 1000:.0f} ms" if seconds < 1 else f"{seconds:.1f} s"
+
+
+def _check_assertion(kind: str, value: str, wins: list[dict]) -> str | None:
+    """None when the assertion holds, otherwise why it does not."""
+    if kind == "focused":
+        focus = windowstate.focused_of(wins)
+        if focus is None:
+            return f"expected focus on {value!r}, but no window has focus"
+        if not windowstate.matches(focus, value):
+            return (f"expected focus on {value!r}, but "
+                    f"{windowstate.label(focus)} has it")
+        return None
+    hits = [w for w in wins if windowstate.matches(w, value)]
+    if kind == "window_exists" and not hits:
+        open_ = ", ".join(f'"{windowstate.short(w, 30)}"' for w in wins[:6])
+        return f"no window matches {value!r} (open: {open_ or 'none'})"
+    if kind == "window_gone" and hits:
+        return f"{windowstate.label(hits[0])} is still open"
+    return None
+
+
+ASSERT_KINDS = ("focused", "window_exists", "window_gone")
+
+
+def _run_assert(step: dict) -> str:
+    checks = [(k, str(step[k])) for k in ASSERT_KINDS if k in step]
+    if not checks:
+        raise ToolError(f"assert needs one of: {', '.join(ASSERT_KINDS)}")
+    deadline = time.monotonic() + max(0.0, min(30.0, float(step.get("timeout_seconds", 0.5))))
+    while True:
+        try:
+            wins = windows.list_windows()
+        except windows.WindowError as exc:
+            raise ToolError(str(exc)) from exc
+        problems = [p for k, v in checks if (p := _check_assertion(k, v, wins))]
+        if not problems:
+            return "assert " + ", ".join(f"{k}={v!r}" for k, v in checks) + ": ok"
+        if time.monotonic() >= deadline:
+            raise ToolError("assert failed: " + "; ".join(problems))
+        time.sleep(0.1)
+
+
+def _run_step(step: dict, ctx: dict) -> str:
+    """Run one step and describe it. Raises ToolError (or KeyError) on failure."""
     action = step.get("action")
-    if action in ("click", "move", "drag", "scroll", "type", "keys"):
+    if action in _INPUT_ACTIONS:
         _require_input()
+        window, expect = step.get("window"), step.get("expect_window")
+        wins = None
+        if window or expect:
+            wins, _ = _guard(_snapshot(), window, expect, _guard_point(step))
+        elif action == "click" and windows.fast_listing():
+            wins = _snapshot()
+    else:
+        wins = None
 
     if action == "click":
         button = step.get("button", "left")
         count = int(step.get("count", 1))
-        input_backend.click(int(step["x"]), int(step["y"]), button=button, count=count)
-        return f"click {button} x{count} at ({step['x']}, {step['y']})"
+        x, y = int(step["x"]), int(step["y"])
+        landed = windowstate.click_context(wins, x, y) if wins else ""
+        input_backend.click(x, y, button=button, count=count)
+        return f"click {button} x{count} at ({x}, {y}){landed}"
     if action == "move":
         input_backend.move(int(step["x"]), int(step["y"]))
         return f"move to ({step['x']}, {step['y']})"
@@ -1167,8 +1917,12 @@ def _run_step(step: dict, baseline=None) -> str:
     if action == "wait_for":
         condition = step.get("condition", "screen_stable")
         timeout = float(step.get("timeout_seconds", 10))
-        met, took = _wait_for(condition, step.get("value"), timeout, baseline)
-        desc = "wait_for " + _describe_wait(condition, step.get("value"), met, took, timeout)
+        met, took, how = _wait_for(
+            condition, step.get("value"), timeout, ctx.pop("baseline", None),
+            step.get("quiet_ms"), step.get("window"), step.get("region"),
+            step.get("scope", "app"))
+        desc = "wait_for " + _describe_wait(condition, step.get("value"), met,
+                                            took, timeout, how)
         if not met:
             raise ToolError(desc)
         return desc
@@ -1179,21 +1933,128 @@ def _run_step(step: dict, baseline=None) -> str:
             return f"focus_window: {windows.activate(str(step['window']))}"
         except windows.WindowError as exc:
             raise ToolError(str(exc)) from exc
+    if action == "click_element":
+        text, point = _click_element(
+            str(step["window"]), step.get("name"), step.get("role"),
+            step.get("index"), step.get("button", "left"),
+            int(step.get("count", 1)), step.get("method", "auto"))
+        ctx["point"] = point
+        return text
+    if action == "assert":
+        return _run_assert(step)
+    if action == "if_window":
+        return _run_if_window(step, ctx)
     raise ToolError(f"Unknown action {action!r}. Use one of: {', '.join(BATCH_ACTIONS)}")
+
+
+def _run_if_window(step: dict, ctx: dict) -> str:
+    value = str(step["value"])
+    condition = step.get("condition", "exists")
+    if condition not in ("exists", "focused", "gone"):
+        raise ToolError("if_window condition must be exists, focused, or gone.")
+    try:
+        wins = windows.list_windows()
+    except windows.WindowError as exc:
+        raise ToolError(str(exc)) from exc
+    hits = [w for w in wins if windowstate.matches(w, value)]
+    holds = {"exists": bool(hits), "gone": not hits,
+             "focused": any(w.get("focused") for w in hits)}[condition]
+    branch = "then" if holds else "else"
+    chosen = step.get(branch) or []
+    if not isinstance(chosen, list):
+        raise ToolError(f"if_window '{branch}' must be a list of steps.")
+    ctx["depth"] = ctx.get("depth", 0) + 1
+    if ctx["depth"] > MAX_BATCH_DEPTH:
+        raise ToolError(f"if_window nests deeper than {MAX_BATCH_DEPTH} levels.")
+    num, indent = ctx["num"], ctx["indent"]
+    ctx["lines"].append(f"{indent}{num}. if_window {value!r} {condition}: "
+                        f"{holds} -> {branch} ({len(chosen)} steps)")
+    ctx["indent"] = indent + "  "
+    try:
+        _run_steps(chosen, ctx, label=f"{num}.")
+    finally:
+        ctx["indent"] = indent
+        ctx["num"] = num
+        ctx["depth"] -= 1
+    return ""
+
+
+def _run_steps(steps: list, ctx: dict, label: str = "") -> None:
+    """Run steps in order, appending one line each to ctx['lines'].
+
+    Raises _BatchStop at the first failure; ctx['lines'] holds what ran.
+    """
+    for i, step in enumerate(steps):
+        num = f"{label}{i + 1}"
+        if not isinstance(step, dict):
+            raise _BatchStop(f"step {num}: not an object")
+        if ctx["ran"] >= MAX_BATCH_STEPS:
+            raise _BatchStop(f"more than {MAX_BATCH_STEPS} steps ran")
+        nxt = steps[i + 1] if i + 1 < len(steps) else None
+        action = step.get("action")
+        ctx["num"] = num
+        #: screen_changed after an action must compare against the screen
+        #: before it, or a change that lands quickly is never seen.
+        if (isinstance(nxt, dict) and nxt.get("action") == "wait_for"
+                and nxt.get("condition") == "screen_changed"):
+            try:
+                ctx["baseline"] = _change_baseline(
+                    nxt.get("window"), nxt.get("region"), nxt.get("scope", "app"))
+            except Exception:  # noqa: BLE001 - fall back to no baseline
+                ctx.pop("baseline", None)
+        started = time.monotonic()
+        try:
+            desc = _run_step(step, ctx)
+        except KeyError as exc:
+            raise _BatchStop(f"step {num} ({action}): missing field {exc}") from exc
+        except _BatchStop:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported to the model
+            raise _BatchStop(f"step {num} ({action}) failed: {exc}") from exc
+        took = time.monotonic() - started
+        ctx["ran"] += 1
+        if desc:
+            ctx["lines"].append(f"{ctx['indent']}{num}. {desc} - {_duration(took)}")
+        point = _step_point(step)
+        if point:
+            ctx["point"] = point
+        ctx["last"] = step
+        if action in _INPUT_ACTIONS:
+            #: Give the app a moment to take one input before the next. None is
+            #: needed when what follows is a wait or a check - that is already
+            #: a wait - or when nothing follows.
+            following = nxt.get("action") if isinstance(nxt, dict) else None
+            if following not in (None, "wait", "wait_for", "assert", "if_window"):
+                time.sleep(0.03 if action == "move" else min(ACTION_PAUSE, 0.08))
+
+
+class _BatchStop(Exception):
+    pass
 
 
 @server.tool(
     "batch",
     "Run a sequence of actions in one call and get a single screenshot at the "
-    "end. Use it whenever you already know the next few steps - e.g. click a "
-    "field, type, press enter, wait for the page. Stops at the first step "
-    "that fails and reports which one. Each step is an object with 'action' "
-    "plus that action's fields: click {x, y, button?, count?}, move {x, y}, "
-    "drag {from_x, from_y, to_x, to_y, button?}, scroll {direction?, amount?, "
-    "x?, y?}, type {text, delay_ms?}, keys {keys}, wait {seconds}, wait_for "
-    "{condition, value?, timeout_seconds?} (same conditions as the wait_for "
-    "tool; a wait_for screen_changed right after an action compares against "
-    "the screen from before that action), focus_window {window}.",
+    "end, plus a report of focus and window changes. Use it whenever you "
+    "already know the next few steps - e.g. click a field, type, press enter, "
+    "wait for the page. Stops at the first step that fails and reports which "
+    "one, with the screenshot of where it stopped. Each step is an object with "
+    "'action' plus that action's fields: click {x, y, button?, count?}, move "
+    "{x, y}, drag {from_x, from_y, to_x, to_y, button?}, scroll {direction?, "
+    "amount?, x?, y?}, type {text, delay_ms?}, keys {keys}, wait {seconds}, "
+    "wait_for {condition, value?, timeout_seconds?, quiet_ms?, window?, "
+    "region?, scope?} (same as the wait_for tool; a wait_for screen_changed "
+    "right after an action compares against the screen from before that "
+    "action), focus_window {window}, assert {focused?, window_exists?, "
+    "window_gone?, timeout_seconds?} (stops the batch unless every given "
+    "condition holds - a title or app substring each), if_window {value, "
+    "condition? exists|focused|gone, then: [steps], else: [steps]}, "
+    "click_element {window, name?, role?, index?, button?, count?, "
+    "method?} (click a control by accessibility name). Any "
+    "click/move/drag/scroll/type/keys step may carry 'window' (raise that "
+    "window first, refuse if it is still not the one the step would reach) or "
+    "'expect_window' (refuse unless it already is). Put one of those, or an "
+    "assert, ahead of clicks aimed at a window that might be covered.",
     {
         "type": "object",
         "properties": {
@@ -1201,7 +2062,11 @@ def _run_step(step: dict, baseline=None) -> str:
                 "type": "array", "minItems": 1, "maxItems": MAX_BATCH_STEPS,
                 "items": {
                     "type": "object",
-                    "properties": {"action": {"type": "string", "enum": BATCH_ACTIONS}},
+                    "properties": {
+                        "action": {"type": "string", "enum": BATCH_ACTIONS},
+                        "window": GUARD_PROPS["window"],
+                        "expect_window": GUARD_PROPS["expect_window"],
+                    },
                     "required": ["action"],
                 },
             },
@@ -1220,49 +2085,27 @@ def tool_batch(steps: list, screenshot_after: str = "monitor",
         raise ToolError(f"At most {MAX_BATCH_STEPS} steps per batch.")
 
     t0 = time.monotonic()
-    done: list[str] = []
-    point = None
+    act = Action(typed=_batch_types(steps))
+    ctx: dict = {"lines": [], "ran": 0, "num": "", "indent": "", "point": None}
     failure = None
-    for i, step in enumerate(steps):
-        if not isinstance(step, dict):
-            failure = f"step {i + 1}: not an object"
-            break
-        nxt = steps[i + 1] if i + 1 < len(steps) else None
-        baseline = None
-        #: screen_changed after an action must compare against the screen
-        #: before it, or a change that lands quickly is never seen.
-        if (isinstance(nxt, dict) and nxt.get("action") == "wait_for"
-                and nxt.get("condition") == "screen_changed"):
-            try:
-                baseline = _frame_signature()
-            except Exception:  # noqa: BLE001 - fall back to no baseline
-                baseline = None
-        try:
-            done.append(f"{i + 1}. " + _run_step(step, step.pop("_baseline", None)))
-        except KeyError as exc:
-            failure = f"step {i + 1} ({step.get('action')}): missing field {exc}"
-            break
-        except Exception as exc:  # noqa: BLE001 - reported to the model
-            failure = f"step {i + 1} ({step.get('action')}) failed: {exc}"
-            break
-        point = _step_point(step) or point
-        if step.get("action") not in ("wait", "wait_for"):
-            time.sleep(min(ACTION_PAUSE, 0.08))
-        if isinstance(nxt, dict) and nxt.get("action") == "wait_for" and baseline is not None:
-            nxt["_baseline"] = baseline
+    try:
+        _run_steps(steps, ctx)
+    except _BatchStop as exc:
+        failure = str(exc)
 
     elapsed = time.monotonic() - t0
-    lines = done[:]
+    lines = ctx["lines"]
     if failure:
         lines.append(f"STOPPED - {failure}. Steps after it were not run.")
-    lines.append(f"({len(done)}/{len(steps)} steps in {elapsed:.1f} s)")
+    lines.append(f"({ctx['ran']} steps in {elapsed:.1f} s)")
     text = "\n".join(lines)
 
-    last = steps[len(done) - 1] if done else None
     settle = settle_ms
-    if settle is None and isinstance(last, dict) and last.get("action") == "wait_for":
+    last = ctx.get("last")
+    if settle is None and isinstance(last, dict) and last.get("action") in (
+            "wait_for", "assert"):
         settle = 0
-    result = _with_shot(text, screenshot_after, point, settle)
+    result = _with_shot(text, screenshot_after, ctx["point"], settle, act)
     if failure and isinstance(result, list):
         result = {"content": result, "isError": True}
     elif failure:

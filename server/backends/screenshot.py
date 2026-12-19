@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import uuid
 
+from . import gnome_helper
 from platform_detect import (
     GNOME, KDE, WAYLAND, WLROOTS, X11,
     desktop, gnome_helper_screenshot, has, run, session_type,
@@ -221,52 +222,84 @@ def _portal_capture(dest: str, timeout: float) -> str:
 
 # ------------------------------------------------------- GNOME helper (fast)
 
-_HELPER = ("org.gnome.Shell", "/com/anthropic/ClaudeComputerUse",
-           "com.anthropic.ClaudeComputerUse")
-_bus_cache: list = []
-
-
-def _session_bus():
-    """One session-bus connection for the life of the server.
-
-    Opening a connection (or spawning gdbus) per capture costs tens of
-    milliseconds that a poll loop such as wait_for pays on every frame.
-    """
-    if not _bus_cache:
-        import gi
-        gi.require_version("Gio", "2.0")
-        from gi.repository import Gio
-        _bus_cache.append(Gio.bus_get_sync(Gio.BusType.SESSION, None))
-    return _bus_cache[0]
-
-
 def _helper_call_screenshot(box, timeout: float) -> str:
     x, y, w, h = box if box else (0, 0, 0, 0)
     try:
-        import gi  # noqa: F401
-        from gi.repository import GLib
-    except ImportError:
-        proc = run([
-            "gdbus", "call", "--session", "--dest", _HELPER[0],
-            "--object-path", _HELPER[1],
-            "--method", f"{_HELPER[2]}.Screenshot",
-            str(x), str(y), str(w), str(h), "false",
-        ], timeout=timeout)
-        if proc.returncode != 0:
-            raise CaptureError(proc.stderr.decode("utf-8", "replace").strip()
-                               or "GNOME helper screenshot failed")
-        out = proc.stdout.decode("utf-8", "replace")
-        start, end = out.find("'"), out.rfind("'")
-        if not 0 <= start < end:
-            raise CaptureError(f"Unexpected reply from GNOME helper: {out!r}")
-        return out[start + 1:end]
+        (path,) = gnome_helper.call(
+            "Screenshot", "(iiiib)", (int(x), int(y), int(w), int(h), False),
+            "(s)", timeout)
+    except gnome_helper.HelperError as exc:
+        raise CaptureError(str(exc)) from exc
+    return path
 
-    reply = _session_bus().call_sync(
-        _HELPER[0], _HELPER[1], _HELPER[2], "Screenshot",
-        GLib.Variant("(iiiib)", (int(x), int(y), int(w), int(h), False)),
-        GLib.VariantType.new("(s)"), 0, int(timeout * 1000), None,
-    )
-    return reply.unpack()[0]
+
+_scaled_state: dict = {}
+
+
+def invalidate() -> None:
+    _scaled_state.clear()
+
+
+def scaled_available(desktop_size: tuple[int, int]) -> bool:
+    """Can the helper hand back an already-downscaled capture?
+
+    Two conditions beyond the helper having the method. The area is given to
+    the Shell in stage coordinates, which equal framebuffer pixels only when
+    nothing is fractionally scaled - otherwise the image would not line up with
+    the pixel grid everything else here uses. And a failure once is taken as a
+    failure for good: retrying a broken path on every screenshot would just add
+    its latency to the fallback.
+    """
+    if "ok" in _scaled_state:
+        return _scaled_state["ok"]
+    ok = False
+    try:
+        order = backend_order()
+        if (order and order[0][0] == "gnome-helper" and gnome_helper.have_gi()
+                and gnome_helper.supports("ScreenshotScaled")):
+            mons = gnome_helper.call_json("GetMonitors") or []
+            width = max((m["x"] + m["width"] for m in mons), default=0)
+            height = max((m["y"] + m["height"] for m in mons), default=0)
+            ok = (bool(mons) and all(m.get("scale", 1) == 1 for m in mons)
+                  and (width, height) == tuple(desktop_size))
+    except Exception:  # noqa: BLE001 - any doubt means the proven path
+        ok = False
+    _scaled_state["ok"] = ok
+    return ok
+
+
+def capture_scaled(box: tuple[int, int, int, int] | None, out_width: int,
+                   desktop_size: tuple[int, int],
+                   timeout: float = 30.0) -> tuple[str, int, int] | None:
+    """Capture box shrunk to out_width pixels wide, or None to use capture().
+
+    Returns (path, image_width, image_height). The Shell shrinks the area
+    before reading it back, so only the pixels that will be sent are ever
+    read or encoded.
+    """
+    if not scaled_available(desktop_size):
+        return None
+    x, y, w, h = box if box else (0, 0, 0, 0)
+    try:
+        path, iw, ih = gnome_helper.call(
+            "ScreenshotScaled", "(iiiii)",
+            (int(x), int(y), int(w), int(h), int(out_width)), "(sii)", timeout)
+    except gnome_helper.HelperError:
+        _scaled_state["ok"] = False
+        return None
+    if not os.path.exists(path):
+        _scaled_state["ok"] = False
+        return None
+    dest = _tmp_png()
+    try:
+        shutil.move(path, dest)
+    except OSError:
+        shutil.copy2(path, dest)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return dest, iw, ih
 
 
 def _gnome_helper_capture(dest: str, timeout: float, box=None) -> str:
@@ -464,7 +497,10 @@ def resize_to_max(path: str, max_dim: int) -> tuple[str, float]:
 
     if _HAS_PIL:
         with Image.open(path) as img:
-            img.resize((new_w, new_h), Image.LANCZOS).save(dest)
+            #: Bilinear is half the cost of Lanczos at these ratios and text stays
+            #: readable; PNG level 1 is ~35% faster to write for a ~15% bigger file.
+            img.convert("RGB").resize((new_w, new_h), Image.BILINEAR).save(
+                dest, format="PNG", compress_level=1)
         return dest, scale
 
     if has("magick") or has("convert"):
