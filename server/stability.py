@@ -158,16 +158,22 @@ def wait_stable(quiet_ms: int, timeout: float, box=None,
     else:
         window = window if box is None else None
 
-    # A region can only be judged by pixels. Anything else can ask the
-    # compositor first. If it says the target never settled within a few quiet
-    # windows, something is repainting forever - a blinking caret damages its
-    # window every half second - so the remaining time goes to the pixel check,
-    # which can tell that apart from real movement.
+    # A region can only be judged by pixels. A window or the screen can also be
+    # judged by the compositor's repaint signals, which cost nothing to listen
+    # to - but they cannot tell a page that is still loading from a spinner or
+    # clock that repaints a few pixels forever (the terminal this runs in does
+    # exactly that), and then the whole budget is spent before the pixel check
+    # even starts. Where a capture costs about as little as listening does
+    # (the compositor shrinks it before reading it back) the pixel check goes
+    # first; the repaint signal is for desktops where each capture is slow, and
+    # gets only a short budget there for the same reason.
     if box is None:
-        budget = min(timeout, max(quiet_ms * 4 / 1000.0, 2.0))
-        if _damage_wait("" if window is None else str(window["id"]),
-                        quiet_ms, budget):
-            return True, time.monotonic() - start, "repaint"
+        desk = geometry.get_desktop()
+        if not screenshot.scaled_available((desk.width, desk.height)):
+            budget = min(timeout, max(quiet_ms * 2 / 1000.0, 0.8))
+            if _damage_wait("" if window is None else str(window["id"]),
+                            quiet_ms, budget):
+                return True, time.monotonic() - start, "repaint"
         if window is not None and wins is not None:
             box = app_box(wins, window)
 
