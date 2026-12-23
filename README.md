@@ -224,7 +224,7 @@ need nothing extra either.
 scripts/build.sh
 ```
 
-This produces `dist/linux-computer-use-1.6.0.mcpb`. Install it by dragging the
+This produces `dist/linux-computer-use-<version>.mcpb`. Install it by dragging the
 file onto Claude Desktop's **Settings → Extensions** pane.
 
 To use it with Claude Code instead:
@@ -297,6 +297,7 @@ python3 scripts/test-gnome-messaging.py
 | `wait` | Pause for a fixed time |
 | `wait_for` | Wait on the machine until an element, dialog or text appears or goes, a window appears, disappears, or gains focus, or the screen settles or changes |
 | `batch` | Run several actions in one call, with one screenshot at the end |
+| `resume` | Continue after a pause caused by the user stepping in |
 | `list_elements` | A window's controls from its accessibility tree, one line each |
 | `click_element` | Press a control by name, in the background where it has an accessibility action |
 | `type_element` | Put text into a field or editor without the keyboard (background) |
@@ -410,10 +411,38 @@ Up to helper v6 the border was a monitor-sized blurred shadow that stalled
 GNOME Shell - and every click's compositor checks behind it - for 250-550 ms
 each time it appeared; v7 draws four plain strips and keeps them between
 uses. It never takes input and is
-hidden for every capture, so it never appears in screenshots. Within a batch,
-the pointer is compared with where the server last left it before each
-pointer step; if the user has moved it, the batch stops with
-`step N: the user moved the pointer (expected x,y, found x,y)`.
+hidden for every capture, so it never appears in screenshots.
+
+### Stepping in
+
+Use your own mouse or keyboard while the server is using them and it stops at
+once, even in the middle of a drag or a sentence: held buttons and keys are
+released, the remaining steps are dropped, and the result says `PAUSED at step
+N`. Input is then refused until the agent calls `resume`, which it is told to
+do only after asking you. `resume` returns the desktop as it is then, so it
+plans again instead of replaying old coordinates.
+
+- Background steps (`click_element`, `type_element`, `menu_select`) in a batch
+  do not pause while you work in another window, only if you use the window
+  they are working on.
+- Nothing is watched between calls, so typing your answer does not pause it.
+- The server cannot check that you were asked; that is up to the agent.
+- A drag that is interrupted is dropped where it was.
+
+`get_desktop_info` with `verbose` says how you are noticed (`pause_on_user`):
+
+- `devices`: reads the physical mouse and keyboard under `/dev/input`, which
+  the server's own virtual device cannot be mistaken for. Needs read access
+  (on most distributions, the `input` group). Only the kind of event is used;
+  which key was pressed is discarded, and nothing is read between calls.
+- `timing`: on GNOME, when they cannot be read, input that came after the
+  server's own last event is taken to be yours. Checked between batch steps.
+- `pointer position only`: a moved pointer is noticed between batch steps
+  (GNOME helper needed), typing is not.
+
+Input that comes through remote control rather than a physical device is
+noticed only by the last two. `python3 scripts/test-takeover.py` checks
+detection on your machine.
 
 ### Updating the GNOME helper without logging out
 
@@ -502,6 +531,7 @@ when running the server directly:
 | Allow window management | `LCU_ALLOW_WINDOW_CONTROL` | `true` | |
 | Allow launching applications | `LCU_ALLOW_APP_LAUNCH` | `true` | |
 | Install missing dependencies automatically | `LCU_ALLOW_INSTALL` | `true` | Off reports what is missing and the commands to fix it, and installs nothing |
+| Pause when I use the mouse or keyboard | `LCU_PAUSE_ON_USER` | `true` | See [Stepping in](#stepping-in) |
 | Maximum screenshot dimension | `LCU_MAX_IMAGE_DIM` | `1400` | Lower costs fewer tokens; higher keeps small text legible |
 | Maximum screenshot pixels | `LCU_MAX_IMAGE_PIXELS` | `800000` | Second cap, applied with the dimension limit; keeps cost independent of aspect ratio |
 | Input backend | `LCU_INPUT_BACKEND` | `auto` | `auto`, `uinput`, `ydotool`, or `xdotool` |
