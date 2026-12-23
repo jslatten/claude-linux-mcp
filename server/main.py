@@ -29,12 +29,13 @@ import geometry  # noqa: E402
 import platform_detect  # noqa: E402
 import provision  # noqa: E402
 import stability  # noqa: E402
+import takeover  # noqa: E402
 import windowstate  # noqa: E402
 from backends import gnome_helper, apps, atspi, clipboard, input as input_backend, notify, screenshot, windows  # noqa: E402
 from backends import keymap  # noqa: E402
 from mcp_server import MCPServer, ToolError, dumps, log  # noqa: E402
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 
 # ------------------------------------------------------------------- settings
 
@@ -77,6 +78,9 @@ ALLOW_APP_LAUNCH = _env_flag("LCU_ALLOW_APP_LAUNCH", True)
 ALLOW_INSTALL = _env_flag("LCU_ALLOW_INSTALL", True)
 MAX_IMAGE_DIM = _env_int("LCU_MAX_IMAGE_DIM", 1400)
 MAX_IMAGE_PIXELS = _env_int("LCU_MAX_IMAGE_PIXELS", 800_000)
+#: Stop, and stay stopped until told to resume, when the user uses their own
+#: mouse or keyboard while this server is using it.
+takeover.enabled = _env_flag("LCU_PAUSE_ON_USER", True)
 INPUT_BACKEND = os.environ.get("LCU_INPUT_BACKEND", "auto").strip().lower() or "auto"
 ACTION_PAUSE = float(os.environ.get("LCU_ACTION_PAUSE", "0.15") or 0.15)
 #: Delay before the screenshot an action returns, so the UI can repaint.
@@ -105,8 +109,9 @@ puts text into a field or editor, read_element_text reads it back, and \
 an accessibility tree, find_text and read_screen_text locate and read text by \
 OCR - far cheaper than an image. Every result names the input method it used; \
 'pointer' or 'keyboard' means the user's own devices were driven (a border is \
-shown on their screen meanwhile), and a batch stops if the user moves the \
-mouse while it runs. \
+shown on their screen meanwhile). If the user uses their mouse or keyboard \
+meanwhile, the action stops and the result says PAUSED: ask them whether to \
+continue, wait for the answer, and only then call 'resume'. \
 Coordinates are in desktop pixels with \
 (0,0) at the top-left of the full multi-monitor desktop; screenshots are \
 downscaled for transmission but the coordinates you pass are always in the \
@@ -121,7 +126,9 @@ them with it.
 
 server = MCPServer("linux-computer-use", VERSION, INSTRUCTIONS)
 #: However a call ends, the "Claude is using your mouse" border goes away.
-server.after_call = devices.release
+server.after_call = lambda: (devices.release(), takeover.end())
+input_backend.before_event = takeover.check
+input_backend.after_event = takeover.sent
 
 #: LCU_RECORD=<file>: append one JSON line per tool call - arguments, time
 #: taken, the text of the result and the size of each image - to build and
@@ -277,6 +284,8 @@ def _needs(component: str):
                 # The dispatcher reports these as bad arguments from the
                 # model; a setup hint on top of that only misleads.
                 raise
+            except takeover.UserTookOver:
+                raise
             except Exception as exc:  # noqa: BLE001 - re-raised below
                 gap = provision.unmet(component)
                 if gap is None:
@@ -296,6 +305,8 @@ def _require_input() -> None:
             "Input control is disabled in this extension's settings. "
             "Enable 'Allow mouse and keyboard control' to use this tool."
         )
+    takeover.require()
+    takeover.begin()
 
 
 def _fit_scale(width: int, height: int) -> float:
@@ -780,6 +791,7 @@ def tool_desktop_info(refresh: bool = False, verbose: bool = False):
         "allow_input": ALLOW_INPUT,
         "allow_window_control": ALLOW_WINDOW_CONTROL,
         "allow_app_launch": ALLOW_APP_LAUNCH,
+        "pause_on_user": takeover.method(),
         "max_image_dimension": MAX_IMAGE_DIM,
     }
     return info if verbose else _compact_info(info)
@@ -1044,6 +1056,7 @@ def tool_control_window(window: str, action: str, x: int | None = None,
                         height: int | None = None):
     if not ALLOW_WINDOW_CONTROL:
         raise ToolError("Window control is disabled in this extension's settings.")
+    takeover.require()
     try:
         if action == "activate":
             return _activate_and_verify(window)
@@ -1232,6 +1245,7 @@ def tool_launch_application(application: str | None = None, uri: str | None = No
                             settle_ms: int | None = None):
     if not ALLOW_APP_LAUNCH:
         raise ToolError("Application launching is disabled in this extension's settings.")
+    takeover.require()
     if not (uri or application):
         raise ToolError("Provide either 'application' or 'uri'.")
     before = _snapshot()
@@ -1278,6 +1292,7 @@ def tool_launch_application(application: str | None = None, uri: str | None = No
                 lines.append("new_document was skipped: input control is disabled.")
             else:
                 devices.begin_call()
+                _require_input()
                 devices.engage(devices.KEYBOARD)
                 input_backend.press_sequence("ctrl+n")
                 devices.release()
@@ -1444,7 +1459,7 @@ def _confirm_point(act: "Action", point) -> None:
 def _click(act: "Action", point: tuple[int, int], button: str, count: int) -> str:
     """Click at point and describe what it landed on, as seen just before."""
     _confirm_point(act, point)
-    devices.check_pointer()
+    _check_pointer()
     devices.engage(devices.POINTER, point)
     hit = _window_at(*point)
     if hit is NO_PICK:
@@ -2852,6 +2867,7 @@ def tool_click_element(window: str, name: str | None = None, role: str | None = 
                        method: str = "auto", screenshot_after: str | None = None,
                        settle_ms: int | None = None, screenshot_region: dict | None = None,
                        watch: dict | None = None):
+    takeover.require()
     act = Action(shot=screenshot_after, region=screenshot_region, named=window,
                  watch=watch)
     text, point = _click_element(window, name, role, index, button, count, method, act)
@@ -2986,6 +3002,7 @@ def _menu_item_by_sight(frame, win: dict, label: str):
 )
 def tool_menu_select(window: str, path: str, screenshot_after: str | None = None,
                      settle_ms: int | None = None, screenshot_region: dict | None = None):
+    takeover.require()
     act = Action(shot=screenshot_after, region=screenshot_region, named=window)
     text = _menu_select(window, path, act)
     return _with_shot(text, None, None, settle_ms, act)
@@ -3186,6 +3203,7 @@ def tool_type_element(window: str, text: str, name: str | None = None,
                       role: str | None = None, index: int | None = None,
                       mode: str = "insert", screenshot_after: str | None = None,
                       settle_ms: int | None = None, screenshot_region: dict | None = None):
+    takeover.require()
     act = Action(typed=True, shot=screenshot_after, region=screenshot_region, named=window)
     result = _type_element(window, text, name, role, index, mode)
     return _with_shot(result, None, None, settle_ms, act)
@@ -3423,6 +3441,8 @@ MAX_BATCH_DEPTH = 3
 _POINTER_ACTIONS = ("click", "move", "drag", "scroll", "path", "pointer_down",
                     "pointer_up")
 _INPUT_ACTIONS = _POINTER_ACTIONS + ("type", "keys")
+#: Steps that change something without the user's mouse or keyboard.
+_BACKGROUND_ACTIONS = ("click_element", "type_element", "menu_select", "focus_window")
 #: Pause after a step before the next one, so the application has taken one
 #: input before the next arrives. Events reach it in order regardless; this is
 #: for the application's own reaction (a click focusing a field before typing).
@@ -3614,21 +3634,39 @@ def _brief_landed(ctx: dict, landed: str) -> str:
     return landed
 
 
+def _check_pointer() -> None:
+    """The pointer check of devices.py, as a pause. It is the one that sees a
+    pointer moved by remote control, which no physical device reports."""
+    try:
+        devices.check_pointer()
+    except devices.UserMoved as exc:
+        if not takeover.enabled:
+            raise ToolError(str(exc)) from exc
+        raise takeover.pause("the user moved the mouse") from exc
+
+
+def _user_is_in(query) -> bool:
+    """Is the window a background step works on the one the user has in front?"""
+    focus = windowstate.focused_of(_snapshot())
+    return focus is not None and bool(query) and windowstate.matches(focus, str(query))
+
+
 def _run_step(step: dict, ctx: dict) -> str:
     """Run one step and describe it. Raises ToolError (or KeyError) on failure."""
     action = step.get("action")
     act = ctx.get("act")
     if act is None and action in _INPUT_ACTIONS + ("click_element",):
         act = ctx["act"] = Action()
+    if action in _BACKGROUND_ACTIONS:
+        takeover.require()
+        takeover.check_background(lambda: _user_is_in(step.get("window")))
     if action in _INPUT_ACTIONS:
         _require_input()
+        takeover.check_step()
         if action in _POINTER_ACTIONS:
             #: The user may have taken the mouse back since the last step;
             #: clicking now would land wherever they left it.
-            try:
-                devices.check_pointer()
-            except devices.UserMoved as exc:
-                raise _BatchStop(f"step {ctx['num']}: {exc}") from exc
+            _check_pointer()
         window, expect = step.get("window"), step.get("expect_window")
         act.wins, act.target = None, None
         if window or expect:
@@ -3740,10 +3778,9 @@ def _run_step(step: dict, ctx: dict) -> str:
     if action == "click_element":
         if step.get("method") == "mouse" or step.get("button", "left") != "left" \
                 or int(step.get("count", 1)) != 1:
-            try:
-                devices.check_pointer()
-            except devices.UserMoved as exc:
-                raise _BatchStop(f"step {ctx['num']}: {exc}") from exc
+            _require_input()
+            takeover.check_step()
+            _check_pointer()
         named = str(step["window"])
         text, point = _click_element(
             named, step.get("name"), step.get("role"),
@@ -3842,6 +3879,9 @@ def _run_steps(steps: list, ctx: dict, label: str = "") -> None:
             raise _BatchStop(f"step {num} ({action}): missing field {exc}") from exc
         except _BatchStop:
             raise
+        except takeover.UserTookOver as exc:
+            input_backend.release_held()
+            raise _BatchPaused(num, action, exc.what) from exc
         except Exception as exc:  # noqa: BLE001 - reported to the model
             raise _BatchStop(f"step {num} ({action}) failed: {exc}") from exc
         took = time.monotonic() - started
@@ -3853,6 +3893,7 @@ def _run_steps(steps: list, ctx: dict, label: str = "") -> None:
             ctx["point"] = point
         ctx["last"] = step
         if action in _INPUT_ACTIONS:
+            takeover.finish_step()
             #: Give the app a moment to take one input before the next. None is
             #: needed when what follows is a wait or a check - that is already
             #: a wait - or when nothing follows.
@@ -3863,6 +3904,16 @@ def _run_steps(steps: list, ctx: dict, label: str = "") -> None:
 
 class _BatchStop(Exception):
     pass
+
+
+class _BatchPaused(_BatchStop):
+    """The user stepped in at this step."""
+
+    def __init__(self, num: str, action: str, what: str):
+        super().__init__(
+            f"PAUSED at step {num} ({action}) - {what}. The steps listed above "
+            "ran; this one may be partly done and none after it ran. Held keys "
+            f"and buttons were released. {takeover.ASK}")
 
 
 @server.tool(
@@ -3904,8 +3955,8 @@ class _BatchStop(Exception):
     "name?, role?, index?} makes every step coordinate (and region, "
     "screenshot_region) relative to that point, e.g. the top-left of a "
     "canvas. 'watch' {window?, name?, role?} reports an element's text "
-    "before and after. A batch that uses the real pointer stops if the user "
-    "moves the mouse between its steps.",
+    "before and after. If the user uses their mouse or keyboard while a "
+    "batch is using it, the batch pauses: see 'resume'.",
     {
         "type": "object",
         "properties": {
@@ -3991,14 +4042,19 @@ def tool_batch(steps: list, screenshot_after: str | None = None,
         ctx["lines"].append(f"Origin ({where[0]}, {where[1]}) = {how}; coordinates "
                             "below are relative to it.")
     failure = None
+    pausing = False
+    takeover.begin()
     try:
         _run_steps(steps, ctx)
     except _BatchStop as exc:
         failure = str(exc)
+        pausing = isinstance(exc, _BatchPaused)
 
     elapsed = time.monotonic() - t0
     lines = ctx["lines"]
-    if failure:
+    if pausing:
+        lines.append(failure)
+    elif failure:
         lines.append(f"STOPPED - {failure}. Steps after it were not run.")
     lines.append(f"({ctx['ran']} steps in {elapsed:.1f} s)")
     text = "\n".join(lines)
@@ -4014,6 +4070,35 @@ def tool_batch(steps: list, screenshot_after: str | None = None,
     elif failure:
         result = {"content": [{"type": "text", "text": result}], "isError": True}
     return result
+
+
+@server.tool(
+    "resume",
+    "Lift the pause that starts when the user uses their own mouse or keyboard "
+    "while an action is using it. Ask the user first and call this only after "
+    "they have said to continue - never on your own. Returns the state of the "
+    "desktop as it is now, with a screenshot: plan again from that. The user "
+    "may have moved, closed or typed into things, so earlier coordinates and "
+    "the steps that did not run may no longer be right.",
+    {"type": "object", "properties": {
+        "screenshot_after": SHOT_PROPS["screenshot_after"]}},
+    annotations={"title": "Resume after the user stepped in"},
+)
+def tool_resume(screenshot_after: str = "window"):
+    was = takeover.resume()
+    if was is None:
+        text = "Input was not paused."
+    else:
+        text = (f"Resumed. It was paused because {was}. This is the desktop now; "
+                "do not reuse earlier coordinates or simply replay the steps "
+                "that did not run.")
+    wins = _snapshot() or []
+    listed = [w for w in wins if windowstate.visible(w)]
+    if listed:
+        text += "\nOpen windows: " + "; ".join(windowstate.label(w) for w in listed[:12])
+        if len(listed) > 12:
+            text += f"; and {len(listed) - 12} more"
+    return _with_shot(text, None, None, 0, Action(shot=screenshot_after))
 
 
 # ---------------------------------------------------------------------- entry

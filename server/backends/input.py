@@ -190,6 +190,89 @@ class XdotoolBackend(InputBackend):
         self._run("keyup", self._keysym(code))
 
 
+# ------------------------------------------------------------ letting go
+
+
+class WatchedBackend(InputBackend):
+    """A backend that asks before each event and knows what it is holding.
+
+    before_event may raise to stop the action (the user has stepped in, see
+    takeover.py). Every event of every action passes through here, so that
+    works in the middle of a drag or a sentence; whatever button or key is
+    down at that moment is released first. Releases are never refused.
+    """
+
+    def __init__(self, inner: InputBackend):
+        self._inner = inner
+        self.name = inner.name
+        self._buttons: list[str] = []
+        self._keys: list[int] = []
+
+    def _ask(self) -> None:
+        if before_event is None:
+            return
+        try:
+            before_event()
+        except Exception:
+            self.release_held()
+            raise
+
+    def _sent(self) -> None:
+        if after_event is not None:
+            after_event()
+
+    def move(self, x: int, y: int) -> None:
+        self._ask()
+        self._inner.move(x, y)
+        self._sent()
+
+    def scroll(self, dx: int, dy: int) -> None:
+        self._ask()
+        self._inner.scroll(dx, dy)
+        self._sent()
+
+    def button(self, name: str, pressed: bool) -> None:
+        if pressed:
+            self._ask()
+            self._buttons.append(name)
+        elif name in self._buttons:
+            self._buttons.remove(name)
+        self._inner.button(name, pressed)
+        self._sent()
+
+    def key_down(self, code: int) -> None:
+        self._ask()
+        self._keys.append(code)
+        self._inner.key_down(code)
+        self._sent()
+
+    def key_up(self, code: int) -> None:
+        if code in self._keys:
+            self._keys.remove(code)
+        self._inner.key_up(code)
+        self._sent()
+
+    def release_held(self) -> None:
+        for code in reversed(self._keys[:]):
+            self.key_up(code)
+        for name in self._buttons[:]:
+            self.button(name, False)
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+#: Called before and after every event sent; set by main.
+before_event = None
+after_event = None
+
+
+def release_held() -> None:
+    """Let go of anything a previous step left pressed."""
+    if isinstance(_backend, WatchedBackend):
+        _backend.release_held()
+
+
 # -------------------------------------------------------------- backend choice
 
 
@@ -226,7 +309,7 @@ def get_backend(preferred: str | None = None) -> InputBackend:
         errors = []
         for name, factory in attempts:
             try:
-                _backend = factory()
+                _backend = WatchedBackend(factory())
                 return _backend
             except (InputError, UinputError, OSError) as exc:
                 errors.append(f"{name}: {exc}")
@@ -468,7 +551,15 @@ def hold_keys(combo: str, duration: float) -> None:
     for mod in modifiers:
         backend.key_down(mod)
     backend.key_down(code)
-    time.sleep(duration)
+    deadline = time.monotonic() + duration
+    try:
+        while (left := deadline - time.monotonic()) > 0:
+            time.sleep(min(left, 0.05))
+            if before_event is not None:
+                before_event()
+    except Exception:
+        release_held()
+        raise
     backend.key_up(code)
     for mod in reversed(modifiers):
         backend.key_up(mod)
@@ -511,15 +602,16 @@ def _type_via_clipboard(text: str) -> str:
         previous = None
 
     clipboard.write(text)
-    time.sleep(0.12)
-    press_combo("ctrl+v")
-    time.sleep(0.25)
-
-    if previous is not None:
-        try:
-            clipboard.write(previous)
-        except Exception:  # noqa: BLE001
-            pass
+    try:
+        time.sleep(0.12)
+        press_combo("ctrl+v")
+        time.sleep(0.25)
+    finally:
+        if previous is not None:
+            try:
+                clipboard.write(previous)
+            except Exception:  # noqa: BLE001
+                pass
     return (
         "text contained characters outside the US-layout keymap, so it was "
         "pasted via the clipboard (Ctrl+V). In a terminal, Ctrl+Shift+V may be "

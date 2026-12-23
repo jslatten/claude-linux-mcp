@@ -2,7 +2,7 @@
   "manifest_version": "0.2",
   "name": "linux-computer-use",
   "display_name": "Linux Computer Use",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Control a Linux desktop: screenshots, mouse, keyboard, windows, clipboard, and applications.",
   "long_description": "Gives Claude the ability to see and control a Linux desktop, closing the gap left by the Windows, macOS, and Android computer-use integrations.\n\nWorks on both Wayland and X11, across GNOME, KDE Plasma, and wlroots compositors (sway, Hyprland). Screen capture uses the XDG desktop portal on modern Wayland sessions, falling back to grim, GNOME Shell, Spectacle, or X11 tools as appropriate. Input is injected through a virtual absolute-positioning device created directly on /dev/uinput, which is compositor-independent and immune to pointer acceleration, so clicks land exactly where they are aimed. ydotool and xdotool are supported as fallbacks.\n\nWindow management on GNOME Wayland requires the bundled GNOME Shell helper extension, since GNOME exposes no window API to applications; KDE needs nothing installed: the server runs scripts inside KWin over D-Bus. sway and Hyprland use their native IPC.",
   "author": {
@@ -36,6 +36,7 @@
         "LCU_ALLOW_WINDOW_CONTROL": "${user_config.allow_window_control}",
         "LCU_ALLOW_APP_LAUNCH": "${user_config.allow_app_launch}",
         "LCU_ALLOW_INSTALL": "${user_config.allow_install}",
+        "LCU_PAUSE_ON_USER": "${user_config.pause_on_user}",
         "LCU_MAX_IMAGE_DIM": "${user_config.max_image_dimension}",
         "LCU_INPUT_BACKEND": "${user_config.input_backend}",
         "LCU_MAX_IMAGE_PIXELS": "${user_config.max_image_pixels}",
@@ -117,6 +118,10 @@
       "description": "Run several actions in one call, with assert and if_window checks, window guards, and per-step timings."
     },
     {
+      "name": "resume",
+      "description": "Continue after a pause caused by the user using their mouse or keyboard."
+    },
+    {
       "name": "list_elements",
       "description": "List the accessible controls of a window, one compact line each (role, name, bounds, unusual states)."
     },
@@ -165,6 +170,13 @@
       "type": "boolean",
       "title": "Allow launching applications",
       "description": "Let Claude start applications and open files or URLs.",
+      "default": true,
+      "required": false
+    },
+    "pause_on_user": {
+      "type": "boolean",
+      "title": "Pause when I use the mouse or keyboard",
+      "description": "Stop as soon as you use your own mouse or keyboard while Claude is using it, and wait until you tell Claude to continue.",
       "default": true,
       "required": false
     },

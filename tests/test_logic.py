@@ -351,6 +351,148 @@ class Strokes(unittest.TestCase):
         self.assertEqual(sent, sum(1 for e in events if e[0] == "move") - 1)
 
 
+class Takeover(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import main
+        import takeover
+        from backends import input as inp
+        cls.main, cls.t, cls.inp = main, takeover, inp
+
+    def setUp(self):
+        self.t.resume()
+        self.t.end()
+        self.addCleanup(self.t.resume)
+        self.addCleanup(self.t.end)
+
+    @staticmethod
+    def event(etype, code, value, at=1.0):
+        import takeover
+        return takeover._EVENT.pack(int(at), int(at % 1 * 1e6), etype, code, value)
+
+    def devices(self, *activity):
+        """Watch a user who does the given things, one per look."""
+        fake = mock.MagicMock()
+        fake.__bool__.return_value = True
+        steps = iter(activity)
+        fake.activity.side_effect = lambda: next(steps, None)
+        self.t._state.update(devices=fake, seen=None, sent=None)
+
+    def reader(self):
+        with mock.patch.object(self.t.glob, "glob", return_value=[]):
+            return self.t.Devices()
+
+    def test_key_presses_count_and_releases_do_not(self):
+        d = self.reader()
+        self.assertIsNone(d.interpret(self.event(1, 30, 0)))
+        self.assertIn("key", d.interpret(self.event(1, 30, 1)))
+        self.assertIn("button", d.interpret(self.event(1, 0x110, 1)))
+
+    def test_a_bump_is_not_a_movement(self):
+        d = self.reader()
+        self.assertIsNone(d.interpret(self.event(2, 0, 10)))
+        self.assertIsNone(d.interpret(self.event(2, 0, 35, at=5.0)), "old motion is forgotten")
+        self.assertIn("moved", d.interpret(self.event(2, 1, -10, at=5.1)))
+
+    def test_only_physical_devices_are_the_users(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+
+            def device(event, where, rel="0", key="0"):
+                caps = f"{root}/devices/{where}/capabilities"
+                os.makedirs(caps)
+                os.makedirs(f"{root}/class/{event}")
+                os.symlink(f"{root}/devices/{where}", f"{root}/class/{event}/device")
+                for name, mask in (("rel", rel), ("key", key)):
+                    with open(f"{caps}/{name}", "w") as fh:
+                        fh.write(mask)
+                return self.t.is_users(event, f"{root}/class")
+            self.assertTrue(device("event1", "pci0/usb1/input1", rel="903"))
+            self.assertTrue(device("event2", "pci0/usb1/input2", key="fffffffffffffffe"))
+            self.assertTrue(device("event3", "virtual/misc/uhid/input3", rel="3"))
+            self.assertFalse(device("event4", "virtual/input/input4", rel="3"))
+            self.assertFalse(device("event5", "platform/pwr/input5", key="8000 10000000000000 0"))
+
+    def test_stepping_in_mid_drag_releases_the_button(self):
+        events = []
+
+        class Fake(self.inp.InputBackend):
+            def move(self, x, y): events.append("move")
+            def button(self, name, down): events.append("down" if down else "up")
+        self.devices(None, None, None, "the user moved the mouse")
+        with mock.patch.object(self.inp, "_backend", self.inp.WatchedBackend(Fake())), \
+                mock.patch.object(self.inp.time, "sleep"):
+            with self.assertRaises(self.t.UserTookOver):
+                self.inp.path([(0, 0), (100, 0)])
+        self.assertEqual(events[:4], ["move", "down", "move", "up"])
+        self.assertNotIn("move", events[4:])
+
+    def test_stepping_in_mid_typing_releases_shift(self):
+        down = set()
+
+        class Fake(self.inp.InputBackend):
+            def key_down(self, code): down.add(code)
+            def key_up(self, code): down.discard(code)
+        self.devices(None, "the user pressed a key")
+        with mock.patch.object(self.inp, "_backend", self.inp.WatchedBackend(Fake())), \
+                mock.patch.object(self.inp.time, "sleep"):
+            with self.assertRaises(self.t.UserTookOver):
+                self.inp.type_text("A")
+        self.assertEqual(down, set())
+
+    def test_batch_pauses_then_refuses_until_resumed(self):
+        self.devices(None, "the user pressed a key")
+        ctx = {"lines": [], "ran": 0, "num": "", "indent": "", "point": None,
+               "act": mock.MagicMock(), "origin": (0, 0), "named": set()}
+        moves = [{"action": "move", "x": i, "y": 0} for i in range(3)]
+        with mock.patch.object(self.main.input_backend, "move") as move, \
+                mock.patch.object(self.main.devices, "engage"), \
+                mock.patch.object(self.main.devices, "check_pointer"):
+            with self.assertRaises(self.main._BatchPaused) as caught:
+                self.main._run_steps(moves, ctx)
+        self.assertEqual(move.call_count, 1)
+        self.assertIn("step 2", str(caught.exception))
+        self.t.end()
+        for call in (lambda: self.main.tool_click(1, 1),
+                     lambda: self.main.tool_type_element("x", "y"),
+                     lambda: self.main.tool_control_window("x", "close")):
+            with self.assertRaisesRegex(self.main.ToolError, "PAUSED"):
+                call()
+        self.assertEqual(self.t.resume(), "the user pressed a key")
+        self.t.require()
+
+    def test_background_steps_ignore_work_in_other_windows(self):
+        self.devices("the user pressed a key")
+        self.t.check_background(lambda: False)
+        self.assertIsNone(self.t.paused())
+        with self.assertRaises(self.t.UserTookOver):
+            self.t.check_background(lambda: True)
+
+    def test_timing_is_used_only_without_devices(self):
+        self.devices()
+        #: GNOME registered the server's event 80 ms late, which is not input
+        #: from anyone else; a later event is.
+        self.t._state.update(sent=100.0, registered=100.08)
+        with mock.patch.object(self.t, "_last_input", return_value=101.0):
+            self.t.check_step()
+            self.t._state["devices"].__bool__.return_value = False
+            with self.assertRaises(self.t.UserTookOver):
+                self.t.check_step()
+        self.t.resume()
+        with mock.patch.object(self.t, "_last_input", return_value=100.081):
+            self.t.check_step()
+
+    def test_timing_waits_for_the_servers_own_event(self):
+        self.devices()
+        self.t._state["devices"].__bool__.return_value = False
+        self.t._state["sent"] = 100.0
+        with mock.patch.object(self.t, "_last_input", side_effect=[90.0, 90.0, 100.05]), \
+                mock.patch.object(self.t.time, "sleep"):
+            self.t.finish_step()
+        self.assertEqual(self.t._state["registered"], 100.05)
+
+
 class BatchOrigin(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
