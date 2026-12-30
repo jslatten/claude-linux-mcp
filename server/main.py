@@ -1024,6 +1024,50 @@ def _activate_and_verify(query: str) -> str:
             f"{now} still has it. Typing now would go there.")
 
 
+#: How long a close request may take to remove the window before the result
+#: says it is still open.
+CLOSE_WAIT = 1.5
+
+
+def _close_and_verify(query: str) -> str:
+    """Ask a window to close and report whether it did.
+
+    Closing is only a request: an application with unsaved work keeps the
+    window and asks what to do, in a dialog inside it or in a window of its
+    own.
+    """
+    target = windows.find_window(query)
+    wid = str(target["id"])
+    before = _snapshot()
+    message = windows.close(wid)
+    if before is None:
+        return message.replace("Closed window:", "Asked window to close:", 1)
+    known = {str(w["id"]) for w in before}
+    name = windowstate.label(target)
+    deadline = time.monotonic() + CLOSE_WAIT
+    while True:
+        time.sleep(0.1)
+        wins = _snapshot()
+        if wins is not None:
+            current = next((w for w in wins if str(w["id"]) == wid), None)
+            if current is None:
+                return message
+            asking = [w for w in wins if str(w["id"]) not in known
+                      and (str(w.get("transient_for")) == wid
+                           or (target.get("pid") and w.get("pid") == target.get("pid")))]
+            dialogs = _inspect(current)
+            if asking or dialogs:
+                lines = [f"Asked {name} to close, but it is still open: a dialog "
+                         "is waiting for an answer."]
+                lines += [f"New {windowstate._kind(w)}: {windowstate.label(w)}"
+                          for w in asking]
+                lines += _dialog_lines(current, dialogs)
+                return "\n".join(lines)
+        if time.monotonic() >= deadline:
+            return (f"Asked {name} to close, but it is still open after "
+                    f"{CLOSE_WAIT:g} s. Take a screenshot to see why.")
+
+
 @server.tool(
     "control_window",
     "Focus, close, move, resize, minimize, maximize, or fullscreen a window. "
@@ -1061,7 +1105,7 @@ def tool_control_window(window: str, action: str, x: int | None = None,
         if action == "activate":
             return _activate_and_verify(window)
         if action == "close":
-            return windows.close(window)
+            return _close_and_verify(window)
         if action == "move_resize":
             if None in (x, y, width, height):
                 raise ToolError("move_resize requires x, y, width, and height.")
@@ -1316,9 +1360,17 @@ def tool_launch_application(application: str | None = None, uri: str | None = No
                      "still be starting, or an existing window kept focus.")
         if focus is not None:
             lines.append(f"Focus is on {windowstate.label(focus)}.")
-    for win in windowstate.diff(before, wins).get("opened", []):
+    opened = windowstate.diff(before, wins).get("opened", [])
+    for win in opened:
         lines.append(f"New {windowstate._kind(win)}: {windowstate.label(win)}")
-    return _with_shot("\n".join(lines), screenshot_after, None, settle_ms)
+    #: The application's window: the one in front, else one it just opened,
+    #: else its topmost. Without any, the focused window is captured.
+    own = sorted((w for w in wins if _same_app(w, app) and windowstate.visible(w)),
+                 key=lambda w: w.get("stack_index", -1), reverse=True)
+    new_ids = {str(w["id"]) for w in opened}
+    fresh = [w for w in own if str(w["id"]) in new_ids]
+    show = mine or next(iter(fresh or (own if app else [])), None)
+    return _with_shot("\n".join(lines), screenshot_after, None, settle_ms, show=show)
 
 
 @server.tool(
@@ -2127,13 +2179,16 @@ def _focus_line(win: dict | None) -> str:
 
 def _with_shot(text: str, scope: str | None = None,
                point: tuple[int, int] | None = None,
-               settle_ms: int | None = None, act: "Action | None" = None):
+               settle_ms: int | None = None, act: "Action | None" = None,
+               show: dict | None = None):
     """Finish an action's result: wait for the UI, report state, attach a shot.
 
     The window report is read after the wait, so a dialog the action opened
     is already there. With scope "none" there is no delay unless the action
     could have opened or closed a window (then up to REACT_MS, ending as soon
     as one does) or a delay is asked for.
+
+    show names the window to capture for 'window' when there is no act.
 
     A failed capture must not turn a successful action into a failed tool
     call - the model would retry an action that already happened.
@@ -2188,6 +2243,11 @@ def _with_shot(text: str, scope: str | None = None,
             text = f"{text}\n{report}"
     if scope == "none":
         return text
+    if act is None and scope in ("window", "changed"):
+        after = _snapshot()
+        if show is not None and after is not None:
+            #: Capture this window, not whichever one has focus.
+            after = [{**w, "focused": str(w["id"]) == str(show["id"])} for w in after]
     try:
         shot = _capture_scope(scope, point, after, act)
     except Exception as exc:  # noqa: BLE001 - see docstring
