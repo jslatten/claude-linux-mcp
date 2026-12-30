@@ -192,6 +192,47 @@ class BatchEngine(unittest.TestCase):
         self.assertIn("missing field", str(cm.exception))
 
 
+class CloseAndLaunchReports(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import main
+        cls.main = main
+
+    def close(self, after, dialogs=()):
+        editor = win(1, "Editor", focused=True)
+        snapshots = iter([[editor]])
+        with mock.patch.object(self.main.windows, "find_window", return_value=editor), \
+                mock.patch.object(self.main.windows, "close",
+                                  return_value="Closed window: Editor"), \
+                mock.patch.object(self.main, "_snapshot",
+                                  side_effect=lambda: next(snapshots, after)), \
+                mock.patch.object(self.main, "_inspect", return_value=list(dialogs)), \
+                mock.patch.object(self.main, "CLOSE_WAIT", 0.2):
+            return self.main._close_and_verify("Editor")
+
+    def test_closed(self):
+        self.assertEqual(self.close([]), "Closed window: Editor")
+
+    def test_blocked_by_dialog(self):
+        text = self.close([win(1, "Editor")], [{"title": "Save Changes?"}])
+        self.assertIn("still open", text)
+        self.assertIn("Save Changes?", text)
+
+    def test_still_open_without_a_dialog(self):
+        self.assertIn("still open after", self.close([win(1, "Editor")]))
+
+    def test_shot_is_of_the_named_window_not_the_focused_one(self):
+        wins = [win(1, "Terminal", focused=True), win(2, "Editor", stack=1)]
+        with mock.patch.object(self.main, "_snapshot", return_value=wins), \
+                mock.patch.object(self.main, "_window_shot",
+                                  side_effect=lambda act, after: (
+                                      [{"type": "text",
+                                        "text": ws.focused_of(after)["title"]}], None)):
+            result = self.main._with_shot("Launched", "window", settle_ms=0,
+                                          show=wins[1])
+        self.assertEqual(result[-1]["text"], "Editor")
+
+
 if __name__ == "__main__":
     unittest.main()
 
