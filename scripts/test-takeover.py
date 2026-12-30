@@ -406,7 +406,7 @@ def with_window(run: Run) -> None:
     gi.require_version("Gtk", "4.0")
     from gi.repository import GLib, Gtk
 
-    app = Gtk.Application(application_id="com.anthropic.claude.takeovertest")
+    app = Gtk.Application(application_id="io.github.jslatten.linuxcomputeruse.takeovertest")
 
     def activate(a):
         win = Gtk.ApplicationWindow(application=a, title="Takeover test")

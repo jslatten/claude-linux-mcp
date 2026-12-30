@@ -21,8 +21,8 @@ import threading
 from platform_detect import has, run
 
 BUS_NAME = "org.gnome.Shell"
-OBJECT_PATH = "/com/anthropic/ClaudeComputerUse"
-INTERFACE = "com.anthropic.ClaudeComputerUse"
+OBJECT_PATH = "/io/github/jslatten/LinuxComputerUse"
+INTERFACE = "io.github.jslatten.LinuxComputerUse"
 
 
 class HelperError(RuntimeError):

@@ -14,7 +14,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-UUID="claude-computer-use@anthropic.com"
+UUID="linux-computer-use@jslatten.github.io"
 
 # Everything this script provisions lives here, outside the bundle, so that
 # reinstalling or upgrading the .mcpb does not discard it.
@@ -579,6 +579,8 @@ setup_gnome() {
         fi
     fi
 
+    run bash "$ROOT/scripts/remove-old-gnome-extension.sh"
+
     if [ "$DRY_RUN" = 1 ]; then
         info "would add $UUID to org.gnome.shell enabled-extensions"
         return 0
@@ -590,7 +592,7 @@ setup_gnome() {
     # the only check that distinguishes "files copied" from "working".
     local live=0
     if have gdbus && gdbus introspect --session --dest org.gnome.Shell \
-            --object-path /com/anthropic/ClaudeComputerUse >/dev/null 2>&1; then
+            --object-path /io/github/jslatten/LinuxComputerUse >/dev/null 2>&1; then
         live=1
     fi
 
@@ -663,7 +665,7 @@ verify() {
 
     if [ "$HAS_GNOME" = 1 ]; then
         if have gdbus && gdbus introspect --session --dest org.gnome.Shell \
-                --object-path /com/anthropic/ClaudeComputerUse >/dev/null 2>&1; then
+                --object-path /io/github/jslatten/LinuxComputerUse >/dev/null 2>&1; then
             ok "gnome:     helper extension is live"
         elif [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$UUID/metadata.json" ]; then
             warn "gnome:     helper installed, waiting for a re-login"

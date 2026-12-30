@@ -153,7 +153,7 @@ def gnome_helper_available() -> bool:
         return False
     proc = run([
         "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
-        "--object-path", "/com/anthropic/ClaudeComputerUse",
+        "--object-path", "/io/github/jslatten/LinuxComputerUse",
     ], timeout=6)
     return proc.returncode == 0 and b"ListWindows" in proc.stdout
 
@@ -169,7 +169,7 @@ def gnome_helper_screenshot() -> bool:
         return False
     proc = run([
         "gdbus", "introspect", "--session", "--dest", "org.gnome.Shell",
-        "--object-path", "/com/anthropic/ClaudeComputerUse",
+        "--object-path", "/io/github/jslatten/LinuxComputerUse",
     ], timeout=6)
     return proc.returncode == 0 and b"Screenshot" in proc.stdout
 

@@ -1,0 +1,105 @@
+{
+  "name": "linux-computer-use",
+  "displayName": "Linux Computer Use",
+  "version": "1.8.0",
+  "description": "Control a Linux desktop: screenshots, mouse, keyboard, windows, clipboard, and applications.",
+  "author": {
+    "name": "Justin Slatten"
+  },
+  "homepage": "https://github.com/jslatten/claude-linux-mcp",
+  "repository": "https://github.com/jslatten/claude-linux-mcp",
+  "license": "MIT",
+  "keywords": [
+    "linux",
+    "computer-use",
+    "desktop",
+    "wayland",
+    "x11",
+    "gnome",
+    "kde",
+    "automation",
+    "accessibility"
+  ],
+  "icon": "./icon.png",
+  "userConfig": {
+    "allow_input": {
+      "type": "boolean",
+      "title": "Allow mouse and keyboard control",
+      "description": "Let Claude move the pointer, click, and type. Turn this off for a screenshot-only, read-only setup.",
+      "default": true
+    },
+    "allow_window_control": {
+      "type": "boolean",
+      "title": "Allow window management",
+      "description": "Let Claude focus, move, resize, and close windows.",
+      "default": true
+    },
+    "allow_app_launch": {
+      "type": "boolean",
+      "title": "Allow launching applications",
+      "description": "Let Claude start applications and open files or URLs.",
+      "default": true
+    },
+    "pause_on_user": {
+      "type": "boolean",
+      "title": "Pause when I use the mouse or keyboard",
+      "description": "Stop as soon as you use your own mouse or keyboard while Claude is using it, and wait until you tell Claude to continue.",
+      "default": true
+    },
+    "allow_install": {
+      "type": "boolean",
+      "title": "Install missing dependencies automatically",
+      "description": "Let Claude install what desktop control needs - helper packages, /dev/uinput access, and the GNOME Shell helper extension - when a tool fails because something is missing. Steps that need root ask for your password through your desktop's standard prompt. Turn this off to be given the commands to run yourself instead.",
+      "default": true
+    },
+    "max_image_dimension": {
+      "type": "number",
+      "title": "Maximum screenshot dimension",
+      "description": "Screenshots are downscaled so their longest side does not exceed this many pixels. Lower values cost fewer tokens; higher values make small text readable.",
+      "default": 1400,
+      "min": 400,
+      "max": 4096
+    },
+    "max_image_pixels": {
+      "type": "number",
+      "title": "Maximum screenshot pixels",
+      "description": "A second cap on total pixels, applied alongside the dimension limit. Without it cost depends on shape: on a wide multi-monitor desktop, cropping to one screen produced a squarer image with more pixels than capturing everything.",
+      "default": 800000,
+      "min": 100000,
+      "max": 8000000
+    },
+    "input_backend": {
+      "type": "string",
+      "title": "Input backend",
+      "description": "Which input injection method to use. 'auto' prefers the built-in uinput device, then ydotool, then xdotool.",
+      "default": "auto"
+    },
+    "record_file": {
+      "type": "string",
+      "title": "Record actions to file",
+      "description": "Optional path of a file to append one JSON line per tool call to (arguments, time taken, result text, image sizes), for benchmarking. Leave empty to record nothing.",
+      "default": ""
+    }
+  },
+  "mcpServers": {
+    "linux-computer-use": {
+      "command": "python3",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server/main.py"
+      ],
+      "env": {
+        "PYTHONPATH": "${CLAUDE_PLUGIN_ROOT}/server",
+        "PYTHONUNBUFFERED": "1",
+        "LCU_ALLOW_INPUT": "${user_config.allow_input}",
+        "LCU_ALLOW_WINDOW_CONTROL": "${user_config.allow_window_control}",
+        "LCU_ALLOW_APP_LAUNCH": "${user_config.allow_app_launch}",
+        "LCU_ALLOW_INSTALL": "${user_config.allow_install}",
+        "LCU_PAUSE_ON_USER": "${user_config.pause_on_user}",
+        "LCU_MAX_IMAGE_DIM": "${user_config.max_image_dimension}",
+        "LCU_INPUT_BACKEND": "${user_config.input_backend}",
+        "LCU_MAX_IMAGE_PIXELS": "${user_config.max_image_pixels}",
+        "LCU_RECORD": "${user_config.record_file}"
+      }
+    }
+  }
+}

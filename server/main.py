@@ -35,7 +35,7 @@ from backends import gnome_helper, apps, atspi, clipboard, input as input_backen
 from backends import keymap  # noqa: E402
 from mcp_server import MCPServer, ToolError, dumps, log  # noqa: E402
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 
 # ------------------------------------------------------------------- settings
 

@@ -165,7 +165,7 @@ def drive(window):
 def test_interactive() -> None:
     print("\nInput injection (a test window will open briefly)")
 
-    app = Gtk.Application(application_id="com.anthropic.claude.selftest")
+    app = Gtk.Application(application_id="io.github.jslatten.linuxcomputeruse.selftest")
 
     def activate(a):
         win = Gtk.ApplicationWindow(application=a, title="Claude self-test")

@@ -249,7 +249,7 @@ GNOME_INSTALL_STEPS = [
     "If it is already installed, log out and back in - GNOME Shell only loads",
     "new extensions at login and cannot restart in place on Wayland. Confirm",
     "it is running with:",
-    "    gnome-extensions info claude-computer-use@anthropic.com",
+    "    gnome-extensions info linux-computer-use@jslatten.github.io",
 ]
 
 

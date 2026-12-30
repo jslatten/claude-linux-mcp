@@ -13,15 +13,16 @@
 # hands-off.
 set -euo pipefail
 
-UUID="claude-computer-use@anthropic.com"
+UUID="linux-computer-use@jslatten.github.io"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$UUID"
-DBUS=(--session --dest org.gnome.Shell --object-path /com/anthropic/ClaudeComputerUse)
-IFACE=com.anthropic.ClaudeComputerUse
+DBUS=(--session --dest org.gnome.Shell --object-path /io/github/jslatten/LinuxComputerUse)
+IFACE=io.github.jslatten.LinuxComputerUse
 
 if [ "${1:-}" != "--no-install" ]; then
     mkdir -p "$DEST"
     cp "$ROOT/gnome-extension/metadata.json" "$ROOT/gnome-extension/extension.js" "$DEST/"
+    bash "$ROOT/scripts/remove-old-gnome-extension.sh"
     echo "Installed version $(grep -o '"version": *[0-9]*' "$DEST/metadata.json" | grep -o '[0-9]*$') to $DEST"
 fi
 WANT="$(grep -o '"version": *[0-9]*' "$DEST/metadata.json" | grep -o '[0-9]*$')"
