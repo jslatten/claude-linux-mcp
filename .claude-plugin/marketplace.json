@@ -1,0 +1,14 @@
+{
+  "name": "jslatten",
+  "description": "Plugins by Justin Slatten.",
+  "owner": {
+    "name": "Justin Slatten"
+  },
+  "plugins": [
+    {
+      "name": "linux-computer-use",
+      "source": "./",
+      "description": "Control a Linux desktop: screenshots, mouse, keyboard, windows, clipboard, and applications."
+    }
+  ]
+}

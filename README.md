@@ -6,6 +6,23 @@ the existing Windows, macOS, and Android computer-use integrations.
 
 Packaged as a `.mcpb` bundle, and equally usable as a plain stdio MCP server.
 
+## Install as a plugin
+
+In Claude Code, including local sessions in the desktop app's Code tab:
+
+```bash
+claude plugin marketplace add jslatten/claude-linux-mcp
+claude plugin install linux-computer-use@jslatten
+```
+
+Auto-update is off by default for marketplaces like this one. To turn it on,
+run `/plugin`, open **Marketplaces**, and select `jslatten`. Updates arrive
+when the version number changes.
+
+For the desktop app's Chat tab, install the `.mcpb` from the
+[latest release](https://github.com/jslatten/claude-linux-mcp/releases/latest)
+instead. Use one or the other, not both.
+
 ## What works where
 
 | Capability | GNOME Wayland | KDE Wayland | wlroots (sway/Hyprland) | X11 |
