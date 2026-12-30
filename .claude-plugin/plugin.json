@@ -1,7 +1,7 @@
 {
   "name": "linux-computer-use",
   "displayName": "Linux Computer Use",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Control a Linux desktop: screenshots, mouse, keyboard, windows, clipboard, and applications.",
   "author": {
     "name": "Justin Slatten"
