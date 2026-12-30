@@ -2,7 +2,7 @@
 # Install the GNOME Shell helper extension that enables window management.
 set -euo pipefail
 
-UUID="claude-computer-use@anthropic.com"
+UUID="linux-computer-use@jslatten.github.io"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../gnome-extension" && pwd)"
 DEST="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$UUID"
 
@@ -21,6 +21,7 @@ fi
 echo "Installing $UUID to $DEST"
 mkdir -p "$DEST"
 cp "$SRC/metadata.json" "$SRC/extension.js" "$DEST/"
+bash "$(dirname "${BASH_SOURCE[0]}")/remove-old-gnome-extension.sh"
 
 echo "Files installed."
 echo

@@ -32,7 +32,7 @@ from platform_detect import GNOME, KDE, WAYLAND, X11, has, run
 BUNDLE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SETUP_SCRIPT = os.path.join(BUNDLE_ROOT, "scripts", "setup.sh")
 
-GNOME_UUID = "claude-computer-use@anthropic.com"
+GNOME_UUID = "linux-computer-use@jslatten.github.io"
 
 #: What each component gives the user, phrased for a sentence addressed to
 #: them rather than for a diagnostic table.

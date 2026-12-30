@@ -1,4 +1,4 @@
-/* Claude Computer Use Helper
+/* Linux Computer Use Helper
  *
  * GNOME on Wayland exposes no window-management API to applications, and the
  * Shell's own Eval endpoint is disabled for security. This extension exports a
@@ -26,7 +26,7 @@ try {
     Mtk = null;
 }
 
-const DBUS_PATH = '/com/anthropic/ClaudeComputerUse';
+const DBUS_PATH = '/io/github/jslatten/LinuxComputerUse';
 
 // Changes every time this file is evaluated, so a caller can tell that a
 // Reload really put new code in place.
@@ -34,7 +34,7 @@ const LOADED_AT = `${Date.now()}-${GLib.uuid_string_random().slice(0, 8)}`;
 
 const DBUS_INTERFACE = `
 <node>
-  <interface name="com.anthropic.ClaudeComputerUse">
+  <interface name="io.github.jslatten.LinuxComputerUse">
     <method name="ListWindows">
       <arg type="s" direction="out" name="windows_json"/>
     </method>
@@ -120,7 +120,7 @@ const ACCENTS = {
     pink: '213,97,153', purple: '145,65,172', slate: '111,131,150',
 };
 
-export default class ClaudeComputerUseExtension extends Extension {
+export default class LinuxComputerUseExtension extends Extension {
     enable() {
         this._waits = new Set();
         this._indicator = null;
@@ -362,7 +362,7 @@ export default class ClaudeComputerUseExtension extends Extension {
         let path = null;
         try {
             const dir = GLib.build_filenamev(
-                [GLib.get_user_runtime_dir(), 'claude-computer-use']);
+                [GLib.get_user_runtime_dir(), 'linux-computer-use']);
             GLib.mkdir_with_parents(dir, 0o700);
             path = GLib.build_filenamev(
                 [dir, `capture-${GLib.uuid_string_random()}.png`]);
@@ -370,7 +370,7 @@ export default class ClaudeComputerUseExtension extends Extension {
                 null, false, Gio.FileCreateFlags.PRIVATE, null);
         } catch (e) {
             invocation.return_dbus_error(
-                'com.anthropic.ClaudeComputerUse.Error', String(e));
+                'io.github.jslatten.LinuxComputerUse.Error', String(e));
             return;
         }
 
@@ -394,7 +394,7 @@ export default class ClaudeComputerUseExtension extends Extension {
                     // Nothing more to clean up.
                 }
                 invocation.return_dbus_error(
-                    'com.anthropic.ClaudeComputerUse.Error', String(e));
+                    'io.github.jslatten.LinuxComputerUse.Error', String(e));
             }
         };
 
@@ -476,7 +476,7 @@ export default class ClaudeComputerUseExtension extends Extension {
         } catch (e) {
             cancel();
             invocation.return_dbus_error(
-                'com.anthropic.ClaudeComputerUse.Error', String(e));
+                'io.github.jslatten.LinuxComputerUse.Error', String(e));
             return;
         }
 
@@ -511,7 +511,7 @@ export default class ClaudeComputerUseExtension extends Extension {
     ScreenshotScaledAsync(params, invocation) {
         const [x, y, width, height, outWidth] = params;
         const fail = e => invocation.return_dbus_error(
-            'com.anthropic.ClaudeComputerUse.Error', String(e));
+            'io.github.jslatten.LinuxComputerUse.Error', String(e));
 
         let stream = null;
         let path = null;
@@ -543,7 +543,7 @@ export default class ClaudeComputerUseExtension extends Extension {
             const imageHeight = texture.get_height();
 
             const dir = GLib.build_filenamev(
-                [GLib.get_user_runtime_dir(), 'claude-computer-use']);
+                [GLib.get_user_runtime_dir(), 'linux-computer-use']);
             GLib.mkdir_with_parents(dir, 0o700);
             path = GLib.build_filenamev(
                 [dir, `capture-${GLib.uuid_string_random()}.png`]);
@@ -665,7 +665,7 @@ export default class ClaudeComputerUseExtension extends Extension {
     _buildIndicator() {
         const rgb = this._accent();
         const frame = new St.Widget({
-            name: 'claude-computer-use-indicator',
+            name: 'linux-computer-use-indicator',
             reactive: false,
             can_focus: false,
             track_hover: false,

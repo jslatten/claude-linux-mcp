@@ -195,7 +195,7 @@ on Wayland, so **log out and back in**. Nothing needs to be run afterwards:
 so the Shell loads it by itself. To confirm:
 
 ```bash
-gnome-extensions info claude-computer-use@anthropic.com   # should say State: ACTIVE
+gnome-extensions info linux-computer-use@jslatten.github.io   # should say State: ACTIVE
 ```
 
 Everything except window management works without this step.
@@ -209,6 +209,11 @@ copied, and can fail there, leaving the extension installed but never enabled.
 Writing the key works identically in both cases, and appends to the list rather
 than replacing it, so your other extensions are untouched. An entry in
 `disabled-extensions` overrides `enabled-extensions`, so that is cleared too.
+
+**Upgrading from 1.7.0 or earlier:** the helper's ID changed from
+`claude-computer-use@anthropic.com` to `linux-computer-use@jslatten.github.io`.
+Run setup again (it removes the old copy), then log out and back in. Window
+management is unavailable in between.
 
 Upgrading the helper needs the same log out and back in. GNOME Shell caches
 extension modules for the life of the session, `disable`/`enable` re-runs the
